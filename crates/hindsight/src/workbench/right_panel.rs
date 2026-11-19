@@ -10,48 +10,92 @@ use std::path::Path;
 
 use hindsight_core::chat::{ChatMessage, ChatRole};
 
-// ---- B19 / 决策 3:右区模式注册表(一期两模式 + [＋] 占位,不堆实现) ----
+// ---- B19 / 决策 3、15、17:右区模式注册表(六模式,两组纯文字切换) ----
+
+/// 右栏头左段的两组(决策 17):工作区「文件 差异」│ 资料库「记忆 技能 洞察 清理」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeGroup {
+    Workspace,
+    Library,
+}
 
 /// 右功能区当前显示哪一种视图,注册表见 `mode_meta`。
-/// 决策 3:一期只实现 FileBrowser / Diff 两项;[＋] 仅占位,以后加模式 = 加一个变体 + 一个视图。
+/// v2:工作区 Files / Diff + 资料库 Memory / Skills / Insights / Cleanup 共六项。
+/// 加新模式 = 加一个变体 + 一个 `mode_meta` 分支(注册表驱动)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RightPanelMode {
+    /// 启动默认(决策 20)
     #[default]
-    FileBrowser,
+    Files,
     Diff,
+    Memory,
+    Skills,
+    Insights,
+    Cleanup,
 }
 
 impl RightPanelMode {
-    /// 一期只暴露这两个;`ALL` 供栏头左段遍历生成纯文字项。
-    pub const ALL: [Self; 2] = [Self::FileBrowser, Self::Diff];
+    /// `ALL` 供栏头左段遍历生成纯文字项;顺序 = 栏头从左到右(工作区在前)。
+    pub const ALL: [Self; 6] = [
+        Self::Files,
+        Self::Diff,
+        Self::Memory,
+        Self::Skills,
+        Self::Insights,
+        Self::Cleanup,
+    ];
+
+    pub fn group(self) -> ModeGroup {
+        match self {
+            Self::Files | Self::Diff => ModeGroup::Workspace,
+            Self::Memory | Self::Skills | Self::Insights | Self::Cleanup => ModeGroup::Library,
+        }
+    }
 
     /// UI 层再过 i18n;这里保持纯数据,不耦合 crate::i18n。
     pub fn label(self) -> &'static str {
         match self {
-            Self::FileBrowser => "File browser",
+            Self::Files => "File browser",
             Self::Diff => "Diff",
+            Self::Memory => "Memory",
+            Self::Skills => "Skills",
+            Self::Insights => "Insights",
+            Self::Cleanup => "Clean up",
         }
     }
 }
 
-/// 栏头右段该摆哪组操作(文件浏览放目录名/搜/收树,差异放统计/跳回/聚焦)。
+/// 栏头右段该摆哪组操作。资料库模式各有自己的筛选/操作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightOps {
-    FileBrowserOps,
-    DiffOps,
+    FileBrowser,
+    Diff,
+    Memory,
+    Skills,
+    Insights,
+    Cleanup,
 }
 
-/// 主体视图形态(树+只读预览 / 占满并排 diff)。
+/// 主体视图形态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RightView {
+    /// 文件浏览:目录树 + 只读预览
     TreeAndPreview,
+    /// 差异:占满并排 diff
     SideBySideDiff,
+    /// 记忆 / 技能:列表 ≈240 + 阅读面 ≈468
+    ListAndReader,
+    /// 洞察:看板卡片按宽度换行
+    Dashboard,
+    /// 清理:候选列表 + 栏头批量操作
+    CleanupList,
 }
 
-/// 注册表项元数据,对应文档「{标题, 栏头右段操作, 主体视图, 是否带树, 状态记忆 key}」。
+/// 注册表项元数据,对应文档「{标题, 分组, 栏头右段操作, 主体视图, 是否带树, 状态记忆 key}」。
 #[derive(Debug, Clone, Copy)]
 pub struct ModeMeta {
     pub title: &'static str,
+    pub group: ModeGroup,
     pub right_ops: RightOps,
     pub view: RightView,
     pub has_dir_tree: bool,
@@ -60,21 +104,127 @@ pub struct ModeMeta {
 
 pub fn mode_meta(mode: RightPanelMode) -> ModeMeta {
     match mode {
-        RightPanelMode::FileBrowser => ModeMeta {
+        RightPanelMode::Files => ModeMeta {
             title: "File browser",
-            right_ops: RightOps::FileBrowserOps,
+            group: ModeGroup::Workspace,
+            right_ops: RightOps::FileBrowser,
             view: RightView::TreeAndPreview,
             has_dir_tree: true,
-            state_key: "right_panel:file_browser",
+            state_key: "right_panel:files",
         },
-        // 选项 A / 差异模式:不带目录树,右区占满 ≈708 → 每侧 354 ≥300 真并排。
         RightPanelMode::Diff => ModeMeta {
             title: "Diff",
-            right_ops: RightOps::DiffOps,
+            group: ModeGroup::Workspace,
+            right_ops: RightOps::Diff,
             view: RightView::SideBySideDiff,
             has_dir_tree: false,
             state_key: "right_panel:diff",
         },
+        RightPanelMode::Memory => ModeMeta {
+            title: "Memory",
+            group: ModeGroup::Library,
+            right_ops: RightOps::Memory,
+            view: RightView::ListAndReader,
+            has_dir_tree: false,
+            state_key: "right_panel:memory",
+        },
+        RightPanelMode::Skills => ModeMeta {
+            title: "Skills",
+            group: ModeGroup::Library,
+            right_ops: RightOps::Skills,
+            view: RightView::ListAndReader,
+            has_dir_tree: false,
+            state_key: "right_panel:skills",
+        },
+        RightPanelMode::Insights => ModeMeta {
+            title: "Insights",
+            group: ModeGroup::Library,
+            right_ops: RightOps::Insights,
+            view: RightView::Dashboard,
+            has_dir_tree: false,
+            state_key: "right_panel:insights",
+        },
+        RightPanelMode::Cleanup => ModeMeta {
+            title: "Clean up",
+            group: ModeGroup::Library,
+            right_ops: RightOps::Cleanup,
+            view: RightView::CleanupList,
+            has_dir_tree: false,
+            state_key: "right_panel:cleanup",
+        },
+    }
+}
+
+// ---- B11 / 决策 19:按会话记忆右区状态(模式、收起、筛选) ----
+
+/// 每个会话各自记住的右区状态(决策 19:模式 / 收起 / 记忆·技能筛选都随会话)。
+/// 新会话或没记录过时用 `Default`:模式 Files、展开、筛选空(渲染层默认取该会话项目)。
+/// 文件浏览的打开文件仍按项目隔离(见 `OpenFilesByProject`),不进这里。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RightSessionState {
+    pub mode: RightPanelMode,
+    pub collapsed: bool,
+    /// 记忆模式栏头筛选(原记忆页侧栏导航),空 = 由渲染层默认该会话项目。
+    pub memory_filter: String,
+    /// 技能模式栏头筛选(原技能页侧栏导航),空 = 默认。
+    pub skills_filter: String,
+}
+
+impl Default for RightSessionState {
+    fn default() -> Self {
+        Self {
+            mode: RightPanelMode::Files,
+            collapsed: false,
+            memory_filter: String::new(),
+            skills_filter: String::new(),
+        }
+    }
+}
+
+/// 按会话(source_key)存取右区状态;只存打开过的会话,关闭会话时 `remove`。
+#[derive(Debug, Default)]
+pub struct RightStateBySession {
+    by_session: std::collections::HashMap<String, RightSessionState>,
+}
+
+impl RightStateBySession {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &str) -> RightSessionState {
+        self.by_session.get(key).cloned().unwrap_or_default()
+    }
+
+    /// 写回某会话的右区状态(切模式 / 折叠 / 筛选时调用)。
+    pub fn set(&mut self, key: &str, state: RightSessionState) {
+        self.by_session.insert(key.to_string(), state);
+    }
+
+    /// 只改模式,其余字段保留(最常用的切模式路径)。
+    pub fn set_mode(&mut self, key: &str, mode: RightPanelMode) {
+        let mut s = self.get(key);
+        s.mode = mode;
+        self.set(key, s);
+    }
+
+    /// 只改收起态,其余字段保留。
+    pub fn set_collapsed(&mut self, key: &str, collapsed: bool) {
+        let mut s = self.get(key);
+        s.collapsed = collapsed;
+        self.set(key, s);
+    }
+
+    pub fn remove(&mut self, key: &str) {
+        self.by_session.remove(key);
+    }
+
+    pub fn len(&self) -> usize {
+        self.by_session.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.by_session.is_empty()
     }
 }
 
@@ -301,15 +451,14 @@ pub struct ChatTreeGroup {
     pub entries: Vec<ChatTreeEntry>,
 }
 
-/// 把一次「点开面包屑」时查询到的全量会话聚成分组树:
-/// 1) 先摘出 favorite 会话,作为唯一的置顶「☆ 已收藏」组(没有收藏会话则不出现);
-/// 2) 其余按 project_path 保序分组(第一次出现的项目先列);
-/// 3) 每组内按 updated_at 倒序(新会话在前)。
+/// 把一次「点开面包屑」时查询到的全量会话聚成分组树:先摘出 favorite 会话
+/// 作为唯一的置顶「☆ 已收藏」组(没有收藏会话则不出现);其余按 project_path
+/// 保序分组(第一次出现的项目先列);每组内按 updated_at 倒序(新会话在前)。
 /// 纯函数、不依赖 gpui / store,便于「未打开不查询 / 分组正确 / 组内倒序」回归。
 pub fn group_chat_tree(sessions: &[SessionMeta]) -> Vec<ChatTreeGroup> {
     // 组内倒序:先把全量按 updated_at 降序排好,再保序塞进各组,组内自然倒序。
     let mut ordered: Vec<&SessionMeta> = sessions.iter().collect();
-    ordered.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+    ordered.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
 
     let mut groups: Vec<ChatTreeGroup> = Vec::new();
 
@@ -363,14 +512,14 @@ mod tests {
 
     #[test]
     fn diff_mode_has_no_dir_tree() {
-        assert!(mode_meta(RightPanelMode::FileBrowser).has_dir_tree);
+        assert!(mode_meta(RightPanelMode::Files).has_dir_tree);
         assert!(!mode_meta(RightPanelMode::Diff).has_dir_tree);
         assert_eq!(
             mode_meta(RightPanelMode::Diff).view,
             RightView::SideBySideDiff
         );
-        assert_eq!(RightPanelMode::default(), RightPanelMode::FileBrowser);
-        assert_eq!(RightPanelMode::ALL.len(), 2);
+        assert_eq!(RightPanelMode::default(), RightPanelMode::Files);
+        assert_eq!(RightPanelMode::ALL.len(), 6);
     }
 
     #[test]
@@ -561,5 +710,91 @@ mod tests {
         // 项目名为空时保留空串,由渲染层显示「Unknown project」
         let empty = vec![meta("x", "", "", 1, false)];
         assert_eq!(group_chat_tree(&empty)[0].name, "");
+    }
+
+    // ---- 阶段 3 · 模式注册表 + 按会话状态 守卫 ----
+
+    #[test]
+    fn six_modes_split_into_two_groups_and_registry_is_complete() {
+        assert_eq!(RightPanelMode::ALL.len(), 6);
+        // 工作区 2 + 资料库 4
+        let ws = RightPanelMode::ALL
+            .iter()
+            .filter(|m| m.group() == ModeGroup::Workspace)
+            .count();
+        let lib = RightPanelMode::ALL
+            .iter()
+            .filter(|m| m.group() == ModeGroup::Library)
+            .count();
+        assert_eq!(ws, 2);
+        assert_eq!(lib, 4);
+        // 每个模式都有注册表项,标题/分组一致,状态 key 唯一
+        let mut keys = std::collections::HashSet::new();
+        for m in RightPanelMode::ALL {
+            let meta = mode_meta(m);
+            assert!(!meta.title.is_empty());
+            assert_eq!(meta.group, m.group());
+            assert!(
+                keys.insert(meta.state_key),
+                "state_key 重复: {}",
+                meta.state_key
+            );
+            assert_eq!(meta.title, m.label());
+        }
+        // 只有文件浏览带目录树;差异并排;记忆/技能列表+阅读;洞察看板;清理列表
+        assert!(mode_meta(RightPanelMode::Files).has_dir_tree);
+        assert_eq!(
+            mode_meta(RightPanelMode::Memory).view,
+            RightView::ListAndReader
+        );
+        assert_eq!(
+            mode_meta(RightPanelMode::Skills).view,
+            RightView::ListAndReader
+        );
+        assert_eq!(
+            mode_meta(RightPanelMode::Insights).view,
+            RightView::Dashboard
+        );
+        assert_eq!(
+            mode_meta(RightPanelMode::Cleanup).view,
+            RightView::CleanupList
+        );
+        assert_eq!(RightPanelMode::default(), RightPanelMode::Files);
+    }
+
+    #[test]
+    fn right_state_is_remembered_per_session() {
+        let mut by = RightStateBySession::new();
+        // 未记录的会话 = 默认 Files + 展开 + 空筛选(决策 20 默认模式)
+        let d = by.get("new-session");
+        assert_eq!(d.mode, RightPanelMode::Files);
+        assert!(!d.collapsed);
+        assert!(d.memory_filter.is_empty());
+        // 会话 1:记忆模式 + 收起 + 筛选 R6Game
+        by.set_mode("s1", RightPanelMode::Memory);
+        by.set_collapsed("s1", true);
+        by.set(
+            "s1",
+            RightSessionState {
+                memory_filter: "R6Game".into(),
+                ..by.get("s1")
+            },
+        );
+        // 会话 2:差异模式(不影响会话 1)
+        by.set_mode("s2", RightPanelMode::Diff);
+        assert_eq!(by.get("s1").mode, RightPanelMode::Memory);
+        assert!(by.get("s1").collapsed);
+        assert_eq!(by.get("s1").memory_filter, "R6Game");
+        assert_eq!(by.get("s2").mode, RightPanelMode::Diff);
+        assert!(!by.get("s2").collapsed, "会话 2 应仍是默认展开");
+        // set_mode 保留同会话的其他字段
+        by.set_mode("s1", RightPanelMode::Skills);
+        assert!(by.get("s1").collapsed, "切模式不应重置收起态");
+        assert_eq!(by.get("s1").memory_filter, "R6Game", "切模式不应清筛选");
+        assert_eq!(by.len(), 2);
+        // 关闭会话清理,回退默认
+        by.remove("s1");
+        assert_eq!(by.get("s1").mode, RightPanelMode::Files);
+        assert_eq!(by.len(), 1);
     }
 }
