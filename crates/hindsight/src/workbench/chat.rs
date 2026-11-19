@@ -13,6 +13,7 @@ use futures::StreamExt;
 use gpui::prelude::FluentBuilder as _;
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::menu::PopupMenuItem;
+use gpui_component::popover::Popover;
 use gpui_component::text::TextView;
 use hindsight_core::chat::{
     self, ChatMessage, ChatMessageKind, ChatRole, CliEvent, CloseResult, ModelPreset, SendAction,
@@ -134,6 +135,12 @@ pub(super) struct ChatState {
     connection: chat::ConnectionOverride,
     /// 连接设置面板内的校验错误/提示(与消息流里的运行错误分开)
     connection_error: Option<String>,
+    /// 阶段 2b 面包屑分组树:点开时才从 store 查该 agent 全部会话(不受 12 条上限)
+    tree_sessions: Vec<SessionMeta>,
+    /// 分组树正在后台查询(加载中占位)
+    tree_loading: bool,
+    /// 上次查询对应的 agent;切 agent 后需重新懒加载(决策 1 联动)
+    tree_agent: Option<AgentId>,
 }
 
 /// 发现下拉模型:优先用 CodeBuddy CLI 的 /model 列表(分「接入内网官方 /
@@ -206,6 +213,9 @@ impl ChatState {
             settings_open: false,
             connection: initial,
             connection_error: None,
+            tree_sessions: Vec::new(),
+            tree_loading: false,
+            tree_agent: None,
         }
     }
 
@@ -292,6 +302,10 @@ impl ChatState {
         });
     }
 
+    // 阶段 2b 起切会话只走面包屑分组树(点历史行 → open_sidebar_session_in_chat
+    // 按 source_key 复用/派生窗口)。直接切自建窗口的入口暂留,阶段 6 删整页时
+    // 与 ⌘K 一起统一清理,先放行避免 dead_code 噪声。
+    #[allow(dead_code)]
     pub(super) fn switch_session(
         &mut self,
         id: u64,
@@ -1012,6 +1026,222 @@ impl Workbench {
         vec![chip, toggle, more.into_any_element()]
     }
 
+    /// 阶段 2b / B2b:面包屑分组树「点开才懒加载」。Popover 的 on_open_change
+    /// 在打开时调用;按顶栏当前 agent 查该 agent 全部会话(决策 14,不受侧栏 12 条
+    /// 上限),写进 chat.tree_sessions,render 里据此画分组树。切 agent 后(tree_agent
+    /// 不同)也重查,保证三级联动里会话列表整体换(决策 1)。
+    fn prepare_chat_tree(&mut self, cx: &mut Context<Self>) {
+        let agent = self.selected_agent;
+        // 同一 agent 且已加载过就不重复查(每次重开 Popover 仍会触发,但缓存有效)
+        if self.chat.tree_agent == agent && !self.chat.tree_sessions.is_empty() {
+            return;
+        }
+        self.chat.tree_loading = true;
+        self.chat.tree_agent = agent;
+        let mut filter = self.current_filter();
+        filter.agents = agent.into_iter().collect();
+        filter.favorite_only = false;
+        filter.roots_only = false; // 全量,连子会话一起
+        filter.limit = i64::MAX; // 决策 14:不受 12 条 / 分页上限
+        filter.offset = 0;
+        if let Ok((sessions, _)) = self.store.list_sessions(&filter) {
+            self.chat.tree_sessions = sessions;
+        } else {
+            self.chat.tree_sessions.clear();
+        }
+        self.chat.tree_loading = false;
+        cx.notify();
+    }
+
+    /// 分组树内容:加载中占位;否则 group_chat_tree 聚合 → 已收藏置顶 + 按项目折叠。
+    /// 点会话行走 open_sidebar_session_in_chat(后台加载转录→派生聊天窗口→切 Chat);
+    /// 底部 ＋ 新建会话;会话被收藏时行首有标记。折叠态复用 session_groups_collapsed。
+    fn render_chat_tree_body(&self, entity: &Entity<Workbench>, cx: &App) -> AnyElement {
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        if self.chat.tree_loading {
+            return div()
+                .w(px(320.))
+                .p(SPACE_LG)
+                .text_size(FONT_CAPTION)
+                .text_color(muted)
+                .child("…")
+                .into_any_element();
+        }
+        let groups = right_panel::group_chat_tree(&self.chat.tree_sessions);
+        let active_key = self
+            .chat
+            .set
+            .active()
+            .source_key
+            .clone()
+            .unwrap_or_default();
+        let many_windows = self.chat.set.sessions.len() > 1;
+        let mut col = v_flex()
+            .id("chat-tree-body")
+            .w(px(320.))
+            .max_h(px(420.))
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(SPACE_SM)
+            .gap(SPACE_XS)
+            .child(
+                div()
+                    .px(SPACE_SM)
+                    .pb(SPACE_XS)
+                    .text_size(FONT_CAPTION)
+                    .text_color(muted)
+                    .child(format!(
+                        "{} · ⌘K {}",
+                        t("Conversation"),
+                        t("Search sessions")
+                    )),
+            );
+        for g in groups {
+            let collapsed = self
+                .session_groups_collapsed
+                .get(&g.path)
+                .copied()
+                .unwrap_or(false);
+            let group_path = g.path.clone();
+            let label = if g.starred {
+                SharedString::from(format!("{} {}", "\u{2606}", t("Starred")))
+            } else if g.name.is_empty() {
+                SharedString::from(t("Unknown project"))
+            } else {
+                SharedString::from(g.name.clone())
+            };
+            let count = g.entries.len();
+            let chevron = if collapsed { "▸ " } else { "▾ " };
+            let toggle_e = entity.clone();
+            let header = h_flex()
+                .id(SharedString::from(format!("chat-tree-group-{}", g.path)))
+                .w_full()
+                .px(SPACE_SM)
+                .py(SPACE_XS)
+                .gap(SPACE_XS)
+                .items_center()
+                .hover(|s| s.bg(theme.muted.opacity(0.4)))
+                .rounded(px(4.))
+                .child(
+                    div()
+                        .text_size(FONT_CAPTION)
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(format!("{chevron}{label} ({count})")),
+                )
+                .on_click(move |_, _window, cx| {
+                    toggle_e.update(cx, |this: &mut Workbench, cx| {
+                        let entry = this
+                            .session_groups_collapsed
+                            .entry(group_path.clone())
+                            .or_insert(false);
+                        *entry = !*entry;
+                        cx.notify();
+                    });
+                })
+                .into_any_element();
+            col = col.child(header);
+            if collapsed {
+                continue;
+            }
+            for e in g.entries {
+                let is_active = !active_key.is_empty() && e.key == active_key;
+                let key = e.key.clone();
+                let title = if e.title.is_empty() {
+                    SharedString::from(t("New conversation"))
+                } else {
+                    SharedString::from(clip_display(&e.title, 30))
+                };
+                let star = self
+                    .chat
+                    .tree_sessions
+                    .iter()
+                    .find(|s| s.key == key)
+                    .is_some_and(|s| s.favorite);
+                let row_e = entity.clone();
+                let row = h_flex()
+                    .id(SharedString::from(format!("chat-tree-row-{}", key)))
+                    .w_full()
+                    .px(SPACE_LG)
+                    .py(SPACE_XS)
+                    .gap(SPACE_XS)
+                    .items_center()
+                    .when(is_active, |r| r.bg(theme.primary.opacity(0.12)))
+                    .hover(|s| s.bg(theme.muted.opacity(0.3)))
+                    .rounded(px(4.))
+                    .child(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(if is_active {
+                                theme.primary
+                            } else {
+                                theme.foreground
+                            })
+                            .child(format!("{}{}", if star { "☆ " } else { "" }, title)),
+                    )
+                    .on_click(move |_, window, cx| {
+                        row_e.update(cx, |this: &mut Workbench, cx| {
+                            this.open_sidebar_session_in_chat(key.clone(), window, cx);
+                        });
+                    })
+                    .into_any_element();
+                col = col.child(row);
+            }
+        }
+        let add_e = entity.clone();
+        col = col
+            .child(div().w_full().border_t_1().border_color(theme.border))
+            .child(
+                h_flex()
+                    .id("chat-tree-new")
+                    .w_full()
+                    .px(SPACE_SM)
+                    .py(SPACE_XS)
+                    .items_center()
+                    .hover(|s| s.bg(theme.muted.opacity(0.3)))
+                    .rounded(px(4.))
+                    .child(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.primary)
+                            .child(format!("＋ {}", t("New conversation"))),
+                    )
+                    .on_click(move |_, window, cx| {
+                        add_e.update(cx, |this: &mut Workbench, cx| {
+                            this.chat.add_session(window, cx);
+                        });
+                    }),
+            );
+        // 多窗口时保留「关闭当前会话」(原标签栏 × 的能力)。
+        if many_windows {
+            let close_e = entity.clone();
+            col = col.child(
+                h_flex()
+                    .id("chat-tree-close")
+                    .w_full()
+                    .px(SPACE_SM)
+                    .py(SPACE_XS)
+                    .items_center()
+                    .hover(|s| s.bg(theme.muted.opacity(0.3)))
+                    .rounded(px(4.))
+                    .child(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(muted)
+                            .child(t("Close conversation")),
+                    )
+                    .on_click(move |_, window, cx| {
+                        close_e.update(cx, |this: &mut Workbench, cx| {
+                            let id = this.chat.set.active_id;
+                            this.chat.close_session(id, window, cx);
+                        });
+                    }),
+            );
+        }
+        col.into_any_element()
+    }
+
     /// header = 工具条(Agent/模型/设置/清空) + 下面一行多会话标签。
     fn render_chat_header(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
@@ -1155,17 +1385,6 @@ impl Workbench {
                 m
             });
 
-        // 会话切换下拉要的快照与实体:下拉菜单是 move 闭包,不能借 &self,
-        // 预先拷出 (id, title) 列表 + entity 的弱引用。
-        let self_sessions_snapshot: Vec<(u64, String)> = self
-            .chat
-            .set
-            .sessions
-            .iter()
-            .map(|s| (s.id, s.title.clone()))
-            .collect();
-        let entity_conv = cx.entity().downgrade();
-
         // + 新建会话:原多会话标签栏的 [+] 能力,收进单横条顶栏。
         let new_btn = Button::new("chat-new-tab")
             .ghost()
@@ -1175,51 +1394,42 @@ impl Workbench {
             .tooltip(t("New conversation"))
             .on_click(cx.listener(|this, _, window, cx| this.chat.add_session(window, cx)));
 
-        // 会话切换下拉:单横条顶栏不再有标签栏,先把「切换会话」能力收到这里。
-        // 阶段 2b 会把这颗按钮升级成「项目 / 当前会话」面包屑 + 分组树(懒加载)。
-        let active_id = self.chat.set.active_id;
-        let conv_dd = Button::new("chat-conv-dd")
-            .small()
-            .outline()
-            .rounded(RADIUS_BUTTON)
-            .label(clip_display(&self.chat.set.active().title.clone(), 24))
-            .icon(icon("icons/chevron-down.svg").with_size(zpx(13.)))
-            .dropdown_menu(move |menu, _, _| {
-                let mut m = menu.min_w(zpx(240.)).scrollable(true).max_h(zpx(420.));
-                for (tab_no, s) in self_sessions_snapshot.iter().enumerate() {
-                    let id = s.0;
-                    let title = s.1.clone();
-                    let label = if title.is_empty() {
-                        format!("{} {}", t("Conversation"), tab_no + 1)
-                    } else {
-                        title
-                    };
-                    let e = entity_conv.clone();
-                    m = m.item(PopupMenuItem::new(label).checked(id == active_id).on_click(
-                        move |_, window, cx| {
-                            e.update(cx, |this: &mut Workbench, cx| {
-                                this.chat.switch_session(id, window, cx);
-                            })
-                            .ok();
-                        },
-                    ));
+        // 阶段 2b / B2:顶栏「项目 / 当前会话」面包屑,点开分组树(懒加载)。
+        // 项目段派生自当前会话(决策 6),不独立选择;会话段是当前窗口标题。
+        let active = self.chat.set.active();
+        let project_label = if active.source_project_name.is_empty() {
+            t("Unknown project").to_string()
+        } else {
+            clip_display(&active.source_project_name, 18)
+        };
+        let conv_title = if active.title.is_empty() {
+            t("New conversation").to_string()
+        } else {
+            clip_display(&active.title, 24)
+        };
+        let crumb_label: SharedString = format!("{project_label} / {conv_title}").into();
+        let prep_entity = cx.entity();
+        let content_entity = cx.entity();
+        let crumb = Popover::new("chat-breadcrumb")
+            .anchor(gpui::Anchor::TopLeft)
+            .trigger(
+                Button::new("chat-conv-dd")
+                    .small()
+                    .outline()
+                    .rounded(RADIUS_BUTTON)
+                    .label(crumb_label)
+                    .icon(icon("icons/chevron-down.svg").with_size(zpx(13.))),
+            )
+            .on_open_change(move |open, _window, cx| {
+                if *open {
+                    prep_entity.update(cx, |this: &mut Workbench, cx| {
+                        this.prepare_chat_tree(cx);
+                    });
                 }
-                // 多会话时保留「关闭当前会话」能力(原标签栏 × 的入口)。
-                if self_sessions_snapshot.len() > 1 {
-                    let e = entity_conv.clone();
-                    m = m
-                        .separator()
-                        .item(PopupMenuItem::new(t("Close conversation")).on_click(
-                            move |_, window, cx| {
-                                e.update(cx, |this: &mut Workbench, cx| {
-                                    let id = this.chat.set.active_id;
-                                    this.chat.close_session(id, window, cx);
-                                })
-                                .ok();
-                            },
-                        ));
-                }
-                m
+            })
+            .content(move |_, _window, cx| {
+                let this = content_entity.read(cx);
+                this.render_chat_tree_body(&content_entity, cx)
             });
 
         // [⋯] 页面导航(决策 13 方案 A):聊天页没有侧栏,页面切换入口收进这里。
@@ -1279,7 +1489,7 @@ impl Workbench {
             .child(new_btn)
             .child(agent_dd)
             .child(model_dd)
-            .child(conv_dd)
+            .child(crumb)
             .child(div().flex_1())
             .children(self.render_chat_project_controls(cx))
             .child(
@@ -2269,10 +2479,25 @@ mod tests {
         assert!(chat.contains("nav(Page::Skills)"), "[⋯] 须含技能");
         assert!(chat.contains("nav(Page::Insights)"), "[⋯] 须含洞察");
         assert!(chat.contains("open_settings(cx)"), "[⋯] 须含设置");
-        // 保留新建 / 切换 / 关闭会话能力(迁进顶栏下拉)
+        // 阶段 2b 契约:面包屑分组树(懒加载)取代临时会话下拉
         assert!(chat.contains("chat-new-tab"), "顶栏须保留 + 新建会话");
-        assert!(chat.contains("switch_session(id"), "顶栏下拉须能切换会话");
-        assert!(chat.contains("close_session(id"), "顶栏下拉须能关闭会话");
+        assert!(chat.contains("chat-breadcrumb"), "顶栏须有面包屑 Popover");
+        assert!(
+            chat.contains("prepare_chat_tree"),
+            "面包屑点开(on_open_change)须触发懒加载"
+        );
+        assert!(
+            chat.contains("group_chat_tree"),
+            "分组树须用 group_chat_tree 聚合(已收藏置顶 + 按项目分组)"
+        );
+        assert!(
+            chat.contains("open_sidebar_session_in_chat"),
+            "分组树点会话行须加载进左聊天"
+        );
+        assert!(
+            chat.contains("close_session(id"),
+            "分组树底部须能关闭当前会话"
+        );
     }
 
     /// 守卫(设计图 1g 往返):从聊天页经 [⋯] 进记忆页再回聊天页,active 会话
@@ -2323,5 +2548,56 @@ mod tests {
             !body.contains("active_id =") && !body.contains("SessionSet::new"),
             "show_page 不得重置 chat.set.active_id 或重建会话集(切页往返须保住当前会话)"
         );
+    }
+
+    // ============ 阶段 2b · 面包屑分组树(懒加载) 回归守卫 ============
+
+    /// 守卫(B2 / B2b / 决策 14 / 18):顶栏是「项目 / 会话」面包屑 Popover;点开
+    /// 才(on_open_change)触发 prepare_chat_tree 懒加载;查询去掉侧栏 12 条上限;
+    /// 切 agent 后按 tree_agent 重查;分组树用 group_chat_tree 且已收藏置顶。
+    /// 纯逻辑部分的回归在 right_panel.rs 的 chat_tree_* 测试里。
+    #[test]
+    fn breadcrumb_tree_lazy_loads_all_sessions_and_starred_first() {
+        let chat = include_str!("chat.rs");
+        let rp = include_str!("right_panel.rs");
+        // 面包屑 = Popover + 打开钩子,不是普通下拉菜单(下拉菜单无法懒加载)
+        assert!(chat.contains("chat-breadcrumb"), "顶栏须有面包屑 Popover");
+        assert!(
+            chat.contains("on_open_change"),
+            "点开面包屑须触发 on_open_change 懒加载"
+        );
+        assert!(
+            chat.contains("prepare_chat_tree(cx)"),
+            "on_open_change 打开时须调 prepare_chat_tree"
+        );
+        // 懒加载全量:不受 12 条 / 分页上限,连子会话一起
+        assert!(
+            chat.contains("filter.limit = i64::MAX"),
+            "面包屑查询须去掉 12 条上限(决策 14)"
+        );
+        assert!(
+            chat.contains("filter.roots_only = false"),
+            "面包屑查询须取全量(含子会话)"
+        );
+        // 三级联动:切 agent 后会话列表整体重查
+        assert!(
+            chat.contains("tree_agent") && chat.contains("self.selected_agent"),
+            "切 agent 后须按 tree_agent 重查会话(决策 1 联动)"
+        );
+        // 分组树:已收藏置顶 + 按项目保序(纯函数在 right_panel.rs)
+        assert!(chat.contains("group_chat_tree"), "渲染须复用分组纯函数");
+        assert!(rp.contains("pub fn group_chat_tree"), "分组纯函数须存在");
+        assert!(
+            rp.contains("starred: true"),
+            "分组纯函数须有已收藏置顶分组(starred 标记)"
+        );
+        // 面包屑项目段派生自当前会话,不是独立选择(决策 6)
+        assert!(
+            chat.contains("source_project_name"),
+            "面包屑项目段须派生自当前会话(决策 6)"
+        );
+        // 顶栏仍单行:没有第二行标签栏
+        let call = concat!("self.render_chat_tabs", "(cx)");
+        assert!(!chat.contains(call), "顶栏仍是单横条,无第二行标签栏");
     }
 }
