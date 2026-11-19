@@ -1155,6 +1155,117 @@ impl Workbench {
                 m
             });
 
+        // 会话切换下拉要的快照与实体:下拉菜单是 move 闭包,不能借 &self,
+        // 预先拷出 (id, title) 列表 + entity 的弱引用。
+        let self_sessions_snapshot: Vec<(u64, String)> = self
+            .chat
+            .set
+            .sessions
+            .iter()
+            .map(|s| (s.id, s.title.clone()))
+            .collect();
+        let entity_conv = cx.entity().downgrade();
+
+        // + 新建会话:原多会话标签栏的 [+] 能力,收进单横条顶栏。
+        let new_btn = Button::new("chat-new-tab")
+            .ghost()
+            .small()
+            .rounded(RADIUS_BUTTON)
+            .label("+")
+            .tooltip(t("New conversation"))
+            .on_click(cx.listener(|this, _, window, cx| this.chat.add_session(window, cx)));
+
+        // 会话切换下拉:单横条顶栏不再有标签栏,先把「切换会话」能力收到这里。
+        // 阶段 2b 会把这颗按钮升级成「项目 / 当前会话」面包屑 + 分组树(懒加载)。
+        let active_id = self.chat.set.active_id;
+        let conv_dd = Button::new("chat-conv-dd")
+            .small()
+            .outline()
+            .rounded(RADIUS_BUTTON)
+            .label(clip_display(&self.chat.set.active().title.clone(), 24))
+            .icon(icon("icons/chevron-down.svg").with_size(zpx(13.)))
+            .dropdown_menu(move |menu, _, _| {
+                let mut m = menu.min_w(zpx(240.)).scrollable(true).max_h(zpx(420.));
+                for (tab_no, s) in self_sessions_snapshot.iter().enumerate() {
+                    let id = s.0;
+                    let title = s.1.clone();
+                    let label = if title.is_empty() {
+                        format!("{} {}", t("Conversation"), tab_no + 1)
+                    } else {
+                        title
+                    };
+                    let e = entity_conv.clone();
+                    m = m.item(PopupMenuItem::new(label).checked(id == active_id).on_click(
+                        move |_, window, cx| {
+                            e.update(cx, |this: &mut Workbench, cx| {
+                                this.chat.switch_session(id, window, cx);
+                            })
+                            .ok();
+                        },
+                    ));
+                }
+                // 多会话时保留「关闭当前会话」能力(原标签栏 × 的入口)。
+                if self_sessions_snapshot.len() > 1 {
+                    let e = entity_conv.clone();
+                    m = m
+                        .separator()
+                        .item(PopupMenuItem::new(t("Close conversation")).on_click(
+                            move |_, window, cx| {
+                                e.update(cx, |this: &mut Workbench, cx| {
+                                    let id = this.chat.set.active_id;
+                                    this.chat.close_session(id, window, cx);
+                                })
+                                .ok();
+                            },
+                        ));
+                }
+                m
+            });
+
+        // [⋯] 页面导航(决策 13 方案 A):聊天页没有侧栏,页面切换入口收进这里。
+        // 走现有 show_page / open_settings / toggle_cleanup,其他页面侧栏照旧。
+        let nav_entity = cx.entity().downgrade();
+        let nav_menu = Button::new("chat-page-nav")
+            .ghost()
+            .small()
+            .rounded(RADIUS_BUTTON)
+            .icon(icon("icons/more-horizontal.svg").with_size(zpx(14.)))
+            .tooltip(t("Navigate"))
+            .dropdown_menu(move |menu, _, _| {
+                let mut m = menu.min_w(zpx(200.));
+                let nav = |page: Page| {
+                    let e = nav_entity.clone();
+                    PopupMenuItem::new(Self::page_label(page)).on_click(move |_, _, cx| {
+                        e.update(cx, |this: &mut Workbench, cx| this.show_page(page, cx))
+                            .ok();
+                    })
+                };
+                m = m
+                    .item(nav(Page::Sessions))
+                    .item(nav(Page::Memory))
+                    .item(nav(Page::Skills))
+                    .item(nav(Page::Insights))
+                    .separator()
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t("Clean Up Sessions")).on_click(move |_, window, cx| {
+                            e.update(cx, |this: &mut Workbench, cx| {
+                                this.toggle_cleanup(window, cx)
+                            })
+                            .ok();
+                        })
+                    })
+                    .separator()
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t("Settings")).on_click(move |_, _, cx| {
+                            e.update(cx, |this: &mut Workbench, cx| this.open_settings(cx))
+                                .ok();
+                        })
+                    });
+                m
+            });
+
         let toolbar = h_flex()
             .w_full()
             .flex_shrink_0()
@@ -1165,15 +1276,10 @@ impl Workbench {
             .bg(theme.background)
             .border_b_1()
             .border_color(theme.border)
-            .child(
-                div()
-                    .text_size(FONT_LABEL)
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    .child(t("Chat")),
-            )
+            .child(new_btn)
             .child(agent_dd)
             .child(model_dd)
+            .child(conv_dd)
             .child(div().flex_1())
             .children(self.render_chat_project_controls(cx))
             .child(
@@ -1198,77 +1304,22 @@ impl Workbench {
                     .on_click(
                         cx.listener(|this, _, window, cx| this.chat.clear_active(window, cx)),
                     ),
-            );
+            )
+            .child(nav_menu);
 
-        v_flex()
-            .w_full()
-            .flex_shrink_0()
-            .bg(theme.background)
-            .child(toolbar)
-            .child(self.render_chat_tabs(cx))
-            .into_any_element()
+        // 单横条:顶栏只有一行,不再挂 render_chat_tabs 那行多会话标签。
+        toolbar.into_any_element()
     }
 
-    /// 多会话标签栏:[+] + 每个会话一个「切换 + 关闭」。
-    fn render_chat_tabs(&self, cx: &Context<Self>) -> AnyElement {
-        let theme = cx.theme();
-        let active_id = self.chat.set.active_id;
-        let mut row = h_flex()
-            .w_full()
-            .flex_shrink_0()
-            .items_center()
-            .gap(SPACE_SM)
-            .px(SPACE_LG)
-            .py(SPACE_SM)
-            .bg(theme.background)
-            .border_b_1()
-            .border_color(theme.border)
-            .child(
-                Button::new("chat-new-tab")
-                    .ghost()
-                    .small()
-                    .rounded(RADIUS_BUTTON)
-                    .label("+")
-                    .tooltip(t("New conversation"))
-                    .on_click(cx.listener(|this, _, window, cx| this.chat.add_session(window, cx))),
-            );
-
-        let show_close = self.chat.set.sessions.len() > 1;
-        for (tab_no, s) in self.chat.set.sessions.iter().enumerate() {
-            let id = s.id;
-            // 空会话(还没发首条消息)用唯一序号占位,避免一堆同名「新对话」;
-            // 也不与 + 的「新对话」动作撞名。发过消息后 title 已是首行摘要。
-            let title = if s.title.is_empty() {
-                format!("{} {}", t("Conversation"), tab_no + 1)
-            } else {
-                s.title.clone()
-            };
-            let is_active = id == active_id;
-            let switch = Button::new(SharedString::from(format!("chat-tab-{id}")))
-                .small()
-                .rounded(RADIUS_BUTTON)
-                .when(is_active, |b| b.primary())
-                .when(!is_active, |b| b.ghost())
-                .label(title)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.chat.switch_session(id, window, cx);
-                }));
-            let mut tab = h_flex().items_center().child(switch);
-            if show_close {
-                let close = Button::new(SharedString::from(format!("chat-tab-close-{id}")))
-                    .ghost()
-                    .small()
-                    .rounded(RADIUS_BUTTON)
-                    .label("×")
-                    .tooltip(t("Close conversation"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.chat.close_session(id, window, cx);
-                    }));
-                tab = tab.child(close);
-            }
-            row = row.child(tab);
+    /// 页面导航菜单里每个页面的显示名。
+    fn page_label(page: Page) -> &'static str {
+        match page {
+            Page::Sessions => t("Sessions"),
+            Page::Memory => t("Memory"),
+            Page::Skills => t("Skills"),
+            Page::Insights => t("Insights"),
+            Page::Chat => t("Chat"),
         }
-        row.into_any_element()
     }
 
     fn render_chat_messages(&self, cx: &Context<Self>) -> AnyElement {
@@ -2189,5 +2240,88 @@ mod tests {
         assert!(msgs.iter().all(|m| m.role == ChatRole::Assistant));
         assert!(msgs[0].content.contains("echo OK"));
         assert!(msgs[1].content.contains("Stdout: OK"));
+    }
+
+    // ============ 阶段 2a · 单横条顶栏 + Chat 页去侧栏 回归守卫 ============
+
+    /// 守卫(决策 13 方案 A / B4):Chat 页不挂常驻侧栏,其他页面与专注模式照旧;
+    /// 顶栏是单横条(不再有第二行多会话标签)。这些是源码级契约,能抓到
+    /// 「侧栏被挂回 Chat 页」或「render_chat_tabs 第二行又回来」的回归。
+    #[test]
+    fn chat_page_has_no_sidebar_and_single_row_top_bar() {
+        let wb = include_str!("../workbench.rs");
+        let chat = include_str!("chat.rs");
+        // 主 Render:侧栏挂法必须带 page != Page::Chat 条件
+        assert!(
+            wb.contains("!self.changes_focus() && self.page != Page::Chat"),
+            "主 Render 必须仅在非 Chat 页挂侧栏(聊天页去 224px 侧栏)"
+        );
+        // 单横条:顶栏不得再调用第二行标签栏函数。目标串用 concat! 拆开拼接,
+        // 避免守卫自身的字符串字面量让 include_str! 自指命中(否则恒 true)。
+        let call = concat!("self.render_chat_tabs", "(cx)");
+        assert!(!chat.contains(call), "单横条顶栏不能再挂第二行多会话标签栏");
+        let def = concat!("fn render_chat", "_tabs");
+        assert!(!chat.contains(def), "多会话标签栏函数应已退场");
+        // [⋯] 页面导航菜单存在,且覆盖四个整页 + 清理 + 设置
+        assert!(chat.contains("chat-page-nav"), "顶栏须有 [⋯] 页面导航按钮");
+        assert!(chat.contains("nav(Page::Sessions)"), "[⋯] 须含会话列表");
+        assert!(chat.contains("nav(Page::Memory)"), "[⋯] 须含记忆");
+        assert!(chat.contains("nav(Page::Skills)"), "[⋯] 须含技能");
+        assert!(chat.contains("nav(Page::Insights)"), "[⋯] 须含洞察");
+        assert!(chat.contains("open_settings(cx)"), "[⋯] 须含设置");
+        // 保留新建 / 切换 / 关闭会话能力(迁进顶栏下拉)
+        assert!(chat.contains("chat-new-tab"), "顶栏须保留 + 新建会话");
+        assert!(chat.contains("switch_session(id"), "顶栏下拉须能切换会话");
+        assert!(chat.contains("close_session(id"), "顶栏下拉须能关闭会话");
+    }
+
+    /// 守卫(设计图 1g 往返):从聊天页经 [⋯] 进记忆页再回聊天页,active 会话
+    /// 不能被切页重置。show_page 里只有「进入 Chat 时 sync_sidebar(空会话 agent)」
+    /// 与「非 Sessions 页清筛选」,不改 chat.set.active_id —— 用纯逻辑镜像 + 源码
+    /// 契约双保险,避免以后有人在 show_page 里加 this.chat.set.active_id = 0。
+    #[test]
+    fn page_round_trip_keeps_active_chat_session() {
+        // 纯逻辑镜像:切页只动 page/筛选,不动 chat active id
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Page {
+            Chat,
+            Memory,
+        }
+        struct App {
+            page: Page,
+            active_id: u64,
+            selected_agent: Option<u8>,
+        }
+        impl App {
+            fn show_page(&mut self, next: Page) {
+                self.page = next;
+                if next != Page::Chat {
+                    // 非 Chat 页清掉侧栏筛选(对应 production 的 selected_agent = None)
+                    self.selected_agent = None;
+                }
+                // 注意:不碰 active_id
+            }
+        }
+        let mut app = App {
+            page: Page::Chat,
+            active_id: 7,
+            selected_agent: Some(2),
+        };
+        app.show_page(Page::Memory);
+        assert_eq!(app.page, Page::Memory);
+        assert_eq!(app.active_id, 7, "进记忆页不应重置 active 会话");
+        app.show_page(Page::Chat);
+        assert_eq!(app.page, Page::Chat);
+        assert_eq!(app.active_id, 7, "回聊天页应保留原 active 会话");
+
+        // 源码契约:show_page 内不得写 chat.set.active_id = ... 或重建会话集
+        let wb = include_str!("../workbench.rs");
+        let start = wb.find("fn show_page(&mut self, page: Page").unwrap();
+        let end = wb[start..].find("\n    fn ").unwrap_or(1200) + start;
+        let body = &wb[start..end];
+        assert!(
+            !body.contains("active_id =") && !body.contains("SessionSet::new"),
+            "show_page 不得重置 chat.set.active_id 或重建会话集(切页往返须保住当前会话)"
+        );
     }
 }

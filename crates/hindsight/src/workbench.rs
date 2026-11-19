@@ -12388,8 +12388,10 @@ impl Render for Workbench {
             .child(
                 h_flex()
                     .size_full()
-                    // 改动面板的专注模式:侧栏与会话列都收起,详情占满窗口(并排对比要宽度)
-                    .when(!self.changes_focus(), |row| {
+                    // 改动面板的专注模式:侧栏与会话列都收起,详情占满窗口(并排对比要宽度)。
+                    // B 方案决策 13(方案 A):Chat 页也不挂常驻侧栏,页面导航收进顶栏
+                    // `[⋯]`,横向宽度让给聊天区与右功能区;其他页面侧栏照旧。
+                    .when(!self.changes_focus() && self.page != Page::Chat, |row| {
                         row.child(self.render_sidebar(window, cx))
                     })
                     // Insights / Memory 是整页目的地:替换中栏+右栏,侧栏导航保持在场
