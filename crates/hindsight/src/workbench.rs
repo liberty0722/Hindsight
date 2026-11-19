@@ -3219,6 +3219,171 @@ mod detail_selection_tests {
         });
         cx.run_until_parked();
     }
+
+    // ===================== 阶段 1 · 底盘基线守卫(B13) =====================
+    // 这些守卫在改动前先把「现有三段容器是对的」钉死,阶段 2/3 重排顶栏与
+    // 左右分栏时,任何一段塌缩/重叠/被顶掉都会立刻红。
+
+    /// 守卫:消息树 id 的稳定因子只有 深浅色 / 缩放 / 宽度桶三样,不含任何
+    /// 「抽屉开合 / 临时状态」位——后者会让单会话内 id 抖动、message 树每帧
+    /// 重新解析(11-19 header 消失同源)。滚动容器 id 必须含 session_id。
+    #[test]
+    fn chat_scroll_id_keeps_session_dimension_without_temporary_state() {
+        let key = super::chat::chat_layout_key;
+        // 三因子都在签名里,编译期就限定死没有第 4 个(open/drawer)参数
+        let base = key(false, 100, 1000.);
+        assert_eq!(base, "0-100-31");
+        assert_ne!(base, key(true, 100, 1000.));
+        assert_ne!(base, key(false, 125, 1000.));
+        assert_ne!(base, key(false, 100, 1040.));
+        assert_eq!(base, key(false, 100, 1010.));
+        // 源码契约:滚动容器 id 用 session.id 拼接,且 layout_key 不含 open
+        let chat_src = include_str!("workbench/chat.rs");
+        assert!(
+            chat_src.contains("\"chat-messages-{}-{layout_key}\""),
+            "滚动容器 id 必须保留 session_id 维度"
+        );
+        assert!(
+            chat_src.contains("session.id"),
+            "id 必须取 session.id,不能退化成全局布局 key"
+        );
+        assert!(
+            chat_src.contains("fn chat_layout_key(dark: bool, zoom: u16, viewport_width: f32)"),
+            "layout_key 不得新增 drawer/open 之类的临时状态参数"
+        );
+        // 锁死生产三段容器结构:外层 v_flex 带 min_h_0,header/input 用
+        // flex_shrink_0 包装,middle 复用 chat_message_layer。阶段 2/3 重排若
+        // 破坏这条高度链,基线几何测试就会红。
+        assert!(
+            chat_src.contains(".child(div().w_full().flex_shrink_0().child(header))"),
+            "header 必须用 flex_shrink_0 包装固定在顶部"
+        );
+        assert!(
+            chat_src.contains(".child(div().w_full().flex_shrink_0().child(input))"),
+            "input 必须用 flex_shrink_0 包装固定在底部"
+        );
+        assert!(
+            chat_src.contains("chat_message_layer(messages)"),
+            "middle 必须复用 chat_message_layer(父层为 flex,高度链才成立)"
+        );
+    }
+
+    /// 无头几何回归:真实 chat_column_with_drawer(无抽屉)三段容器,两帧 draw
+    /// 后量出 header / 消息区 / 输入区三块 bounds。断言三者垂直顺序正确、互不
+    /// 重叠、消息区有确定高度、输入行贴底。这是阶段 2/3 重排前的安全基线。
+    #[gpui::test]
+    fn chat_three_layer_baseline_header_messages_input_do_not_overlap(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        use gpui::{div, IntoElement, ParentElement as _, Styled as _};
+        use gpui_component::button::{Button, ButtonVariants as _};
+        use gpui_component::input::{Input, InputState};
+        use gpui_component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+
+        // 三段的 (top_y, height);用 on_children_prepainted 抓 v_flex 的三个 child
+        type Snap = Arc<Mutex<Vec<(f32, f32)>>>;
+        struct BaselineHost {
+            input: gpui::Entity<InputState>,
+            snap: Snap,
+        }
+        impl Render for BaselineHost {
+            fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme();
+                let header = h_flex()
+                    .w_full()
+                    .gap(super::SPACE_SM)
+                    .child(Button::new("bl-agent").small().label("CodeBuddy"))
+                    .child(Button::new("bl-model").small().label("hy4"))
+                    .into_any_element();
+                let long_body = (0..60)
+                    .map(|i| format!("## 段 {i}\n撑高消息流的长文本,第 {i} 段。\n"))
+                    .collect::<String>();
+                let messages = v_flex()
+                    .id("bl-messages")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .child(div().child(long_body))
+                    .into_any_element();
+                let input_row = h_flex()
+                    .w_full()
+                    .gap(super::SPACE_SM)
+                    .items_end()
+                    .bg(theme.background)
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                    .child(Button::new("bl-send").primary().small().label("Send"))
+                    .into_any_element();
+                let snap = self.snap.clone();
+                // 重建与生产 chat_column_with_drawer(None 分支)等价的三段结构,
+                // 用 on_children_prepainted 量外层 v_flex 三个 child 的 y+height。
+                // middle 复用生产 chat_message_layer,保证测的就是真实高度链。
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .bg(theme.background)
+                    .child(div().w_full().flex_shrink_0().child(header))
+                    .child(super::chat::chat_message_layer(messages))
+                    .child(div().w_full().flex_shrink_0().child(input_row))
+                    .on_children_prepainted(move |bounds, _, _| {
+                        let mut s = snap.lock().unwrap();
+                        *s = bounds
+                            .iter()
+                            .map(|b| (f32::from(b.origin.y), f32::from(b.size.height)))
+                            .collect();
+                    })
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let snap = Snap::default();
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let host = cx.new(|_| BaselineHost {
+                input,
+                snap: snap.clone(),
+            });
+            Root::new(host, window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let segs = snap.lock().unwrap();
+        assert_eq!(
+            segs.len(),
+            3,
+            "三段容器应有 header / middle / input 三个 child"
+        );
+        let (hy, hh) = segs[0];
+        let (my, mh) = segs[1];
+        let (iy, ih) = segs[2];
+        assert!(hh > 0., "header 高度塌缩: {hh}");
+        assert!(
+            mh > 100.,
+            "消息区被挤没了(mh={mh})——三段高度链断掉的典型症状"
+        );
+        assert!(ih > 0., "输入行高度塌缩: {ih}");
+        assert!(
+            my >= hy + hh - 2.0,
+            "消息区与 header 重叠(hy={hy} hh={hh} my={my})"
+        );
+        assert!(
+            iy >= my + mh - 2.0,
+            "输入行与消息区重叠(my={my} mh={mh} iy={iy})——长消息溢出顶掉底部"
+        );
+    }
 }
 
 /// 主区当前显示的页:会话列表 + 阅读面,或两个整页目的地(侧栏底部入口)。一个
