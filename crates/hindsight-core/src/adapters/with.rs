@@ -275,11 +275,19 @@ impl WithAdapter {
 
         for turn in &turns {
             if let Some(p) = payloads.get(&turn.message_id) {
-                if let Some(m) = p.get("model_name").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                if let Some(m) = p
+                    .get("model_name")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
                     model = Some(m.to_string());
                 }
                 tokens += p.get("total_tokens").and_then(Value::as_i64).unwrap_or(0);
-                let req = p.get("request").and_then(Value::as_str).unwrap_or("").trim();
+                let req = p
+                    .get("request")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim();
                 if let Some(i) = prompts
                     .iter()
                     .enumerate()
@@ -295,7 +303,9 @@ impl WithAdapter {
                 .iter()
                 .enumerate()
                 .filter(|(i, (ms, _))| {
-                    !used_prompts.contains(i) && turn.request_ms > 0 && (ms - turn.request_ms).abs() <= 600_000
+                    !used_prompts.contains(i)
+                        && turn.request_ms > 0
+                        && (ms - turn.request_ms).abs() <= 600_000
                 })
                 .min_by_key(|(_, (ms, _))| (ms - turn.request_ms).abs())
                 .map(|(i, _)| i);
@@ -384,7 +394,9 @@ impl WithAdapter {
 /// 项目路径:终端 cwd 出现最多的那个;没有 cwd 时,把文件 / 目录参数归到 With 登记的
 /// 工作区根(`workspaces.path`)里,命中最多的那个
 fn resolve_project(conn: &rusqlite::Connection, counts: HashMap<String, usize>) -> String {
-    let (cwds, hints): (Vec<_>, Vec<_>) = counts.into_iter().partition(|(k, _)| !k.starts_with('\u{1}'));
+    let (cwds, hints): (Vec<_>, Vec<_>) = counts
+        .into_iter()
+        .partition(|(k, _)| !k.starts_with('\u{1}'));
     if let Some((p, _)) = cwds
         .into_iter()
         .max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
@@ -434,7 +446,11 @@ fn local_dt_ms(s: &str) -> i64 {
         return ms;
     }
     let t = s.replace('T', " ");
-    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"] {
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d %H:%M",
+    ] {
         if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(&t, fmt) {
             return local_ms(ndt).unwrap_or(0);
         }
@@ -473,7 +489,9 @@ fn parse_events(s: &str) -> Vec<Value> {
 }
 
 fn raw<'a>(e: &'a Value, key: &str) -> Option<&'a Value> {
-    e.get("rawEvent").and_then(|r| r.get(key)).or_else(|| e.get(key))
+    e.get("rawEvent")
+        .and_then(|r| r.get(key))
+        .or_else(|| e.get(key))
 }
 
 fn raw_str<'a>(e: &'a Value, key: &str) -> &'a str {
@@ -535,7 +553,11 @@ fn render_turn(
         .and_then(|e| e.get("timestamp"))
         .map(to_epoch_ms)
         .unwrap_or(0);
-    let user_ts = if turn.request_ms > 0 { turn.request_ms } else { run_ts };
+    let user_ts = if turn.request_ms > 0 {
+        turn.request_ms
+    } else {
+        run_ts
+    };
 
     let mut request = p
         .get("request")
@@ -585,7 +607,11 @@ fn render_turn(
                     continue;
                 }
                 let name = raw_str(e, "name");
-                let name = if name.is_empty() { raw_str(e, "display_name") } else { name };
+                let name = if name.is_empty() {
+                    raw_str(e, "display_name")
+                } else {
+                    name
+                };
                 tool_index.insert(id.clone(), cur.tools.len());
                 cur.tools.push(PendingTool {
                     id,
@@ -597,8 +623,12 @@ fn render_turn(
             }
             "TOOL_CALL_ARGS" => {
                 let id = raw_str(e, "tool_call_id");
-                let Some(&i) = tool_index.get(id) else { continue };
-                let Some(tool) = cur.tools.get_mut(i).filter(|t| t.id == id) else { continue };
+                let Some(&i) = tool_index.get(id) else {
+                    continue;
+                };
+                let Some(tool) = cur.tools.get_mut(i).filter(|t| t.id == id) else {
+                    continue;
+                };
                 let mut doc = raw(e, "document").cloned().unwrap_or(Value::Null);
                 if let Value::Object(map) = &mut doc {
                     for k in DISPLAY_KEYS {
@@ -623,8 +653,12 @@ fn render_turn(
             }
             "TOOL_CALL_RESULT" => {
                 let id = raw_str(e, "tool_call_id");
-                let Some(&i) = tool_index.get(id) else { continue };
-                let Some(tool) = cur.tools.get_mut(i).filter(|t| t.id == id) else { continue };
+                let Some(&i) = tool_index.get(id) else {
+                    continue;
+                };
+                let Some(tool) = cur.tools.get_mut(i).filter(|t| t.id == id) else {
+                    continue;
+                };
                 let err = raw(e, "error").filter(|v| !v.is_null());
                 let result = raw(e, "result").map(value_text).unwrap_or_default();
                 match err {
@@ -783,9 +817,19 @@ mod tests {
             {"type":"STEP_FINISHED","rawEvent":{}},
             {"type":"RUN_FINISHED","rawEvent":{}}
         ]);
-        let s = resp.as_array().unwrap().iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",");
+        let s = resp
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
         let p = serde_json::json!({"request":"hi","response":s,"attached_images":[{"cos_url":"https://x/y.png"}]});
-        let turn = IndexTurn { message_id: "m".into(), request_ms: 5, status: "done".into() };
+        let turn = IndexTurn {
+            message_id: "m".into(),
+            request_ms: 5,
+            status: "done".into(),
+        };
         let mut out = Vec::new();
         let mut cwd = HashMap::new();
         render_turn(&p, &turn, Some("m1"), &mut out, &mut cwd);
@@ -794,7 +838,11 @@ mod tests {
         assert!(out[0].text.ends_with("[image]"));
         assert_eq!(out[1].tool_calls.len(), 1);
         assert_eq!(out[1].tool_calls[0].output.as_deref(), Some("ok"));
-        assert!(!out[1].tool_calls[0].input.as_deref().unwrap().contains("sub_content"));
+        assert!(!out[1].tool_calls[0]
+            .input
+            .as_deref()
+            .unwrap()
+            .contains("sub_content"));
         assert_eq!(out[1].thinking.as_deref(), Some("think"));
         assert_eq!(out[2].text, "hello");
         assert_eq!(out[2].timestamp, Some(1794901210000));

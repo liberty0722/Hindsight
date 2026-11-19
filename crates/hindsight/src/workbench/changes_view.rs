@@ -722,8 +722,9 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// 关掉面板,滚到这次改动所在的消息、展开它的工具簇并高亮
-    fn jump_to_change(&mut self, msg_ix: usize, cx: &mut Context<Self>) {
+    /// 关掉面板,滚到这次改动所在的消息、展开它的工具簇并高亮。
+    /// Context 抽屉 Files 的「跳到消息」也复用这一条 seq 落点逻辑。
+    pub(super) fn jump_to_change(&mut self, msg_ix: usize, cx: &mut Context<Self>) {
         let Some(detail) = &mut self.detail else {
             return;
         };

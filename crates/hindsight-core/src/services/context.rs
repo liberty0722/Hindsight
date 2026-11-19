@@ -167,7 +167,10 @@ mod tests {
     fn fixtures() -> Vec<ProjectInfo> {
         vec![
             project("/Users/t/Github/hindsight", "hindsight"),
-            project("/Users/t/Github/hindsight/crates/hindsight-core", "hindsight-core"),
+            project(
+                "/Users/t/Github/hindsight/crates/hindsight-core",
+                "hindsight-core",
+            ),
             project("/Users/t/Github/hindsight-old", "hindsight-old"),
             project("/Users/t/Work/api", "api"),
             project("", ""),

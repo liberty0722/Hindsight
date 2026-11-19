@@ -741,7 +741,11 @@ pub fn help() -> String {
         ));
     }
     for p in PLAIN {
-        out.push_str(&row(format!("  hindsight-cli {}", p.name), p.summary, CMD_COL));
+        out.push_str(&row(
+            format!("  hindsight-cli {}", p.name),
+            p.summary,
+            CMD_COL,
+        ));
     }
     out.push_str(HELP_GLOBALS);
     for c in COMMANDS {
@@ -1012,9 +1016,8 @@ mod tests {
         );
 
         let bare = handoff_text("codex:1", "", None);
-        assert!(
-            bare.starts_with("Continue from an earlier coding-agent session indexed by Hindsight.\n")
-        );
+        assert!(bare
+            .starts_with("Continue from an earlier coding-agent session indexed by Hindsight.\n"));
         assert!(bare.ends_with("\nhindsight-cli show codex:1\n"), "{bare}");
     }
 
@@ -1457,11 +1460,16 @@ mod tests {
     #[test]
     fn path_hint_quotes_spaces_and_skips_bin_dirs() {
         assert_eq!(path_hint(Path::new("/usr/bin/hindsight-cli")), None);
-        assert_eq!(path_hint(Path::new("/home/me/.local/bin/hindsight-cli")), None);
+        assert_eq!(
+            path_hint(Path::new("/home/me/.local/bin/hindsight-cli")),
+            None
+        );
         // current_exe 失败时的兜底裸名:没有目录可说,别给自指的 ln
         assert_eq!(path_hint(Path::new("hindsight-cli")), None);
-        let hint = path_hint(Path::new("/Apps/My Hindsight.app/Contents/MacOS/hindsight-cli"))
-            .expect("bundle 里要给提示");
+        let hint = path_hint(Path::new(
+            "/Apps/My Hindsight.app/Contents/MacOS/hindsight-cli",
+        ))
+        .expect("bundle 里要给提示");
         if cfg!(target_os = "windows") {
             // Windows 没有 ln -s,给的是"把这个目录加进 PATH"
             assert!(hint.contains("MacOS"), "{hint}");

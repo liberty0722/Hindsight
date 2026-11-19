@@ -345,6 +345,9 @@ impl ChatState {
         title: String,
         transcript: &[TranscriptMessage],
         agent: AgentId,
+        project_path: String,
+        project_name: String,
+        host: String,
         window: &mut Window,
         cx: &mut Context<Workbench>,
     ) {
@@ -353,6 +356,11 @@ impl ChatState {
         let (_id, is_new) = self
             .set
             .open_from_source(source_key, title, messages, agent);
+        // 派生/复用都刷新一次项目归属:同一条历史再次打开时也能拿到最新的绑定。
+        let active = self.set.active_mut();
+        active.source_project_path = project_path;
+        active.source_project_name = project_name;
+        active.source_host = host;
         if is_new {
             self.scrolls.push(ScrollHandle::new());
         }
@@ -657,12 +665,79 @@ fn do_send(job: SendJob) -> Result<SendOutcome, String> {
 
 /// 三段布局(header / 消息流 / 输入行)组装,抽成自由函数以便无头渲染测试复用。
 /// `flex_1 + min_h_0` 让消息流吃掉剩余高度,`flex_shrink_0` 让输入行固定在底部。
+/// TextView 的 Markdown 解析与行高是在构造那一刻按可用宽度固化的(详情页
+/// `markdown_body` 把主题写进 id 是同一套道理)。聊天页里抽屉展开、缩放档位、
+/// 窗口宽度、深浅色任一变化都会改变正文可用宽度;把这些因子写进元素 id,让
+/// GPUI 重新解析而不是复用旧测量结果,否则长正文会留下上一帧的残影、行叠显。
+/// 宽度按 32px 分桶,免得拖动窗口时每像素都重建整棵消息树。
+pub(super) fn chat_layout_key(dark: bool, zoom: u16, viewport_width: f32) -> String {
+    format!(
+        "{}-{}-{}",
+        u8::from(dark),
+        zoom,
+        (viewport_width / 32.) as i32
+    )
+}
+
+/// 用户气泡的纯文本正文。气泡自身只给 `max_w(85%)`、靠内容撑宽；正文外层必须
+/// 有确定宽度，否则 GPUI 会先用 0 宽量文字，把「一字一行」写进测量缓存，长消息
+/// 最终被压成只剩内边距的一条竖线（2026-11-19 用户截图）。抽成函数便于几何回归。
+pub(super) fn chat_user_content(text: SharedString, foreground: Hsla) -> AnyElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .text_size(FONT_CAPTION)
+        .text_color(foreground)
+        .child(text)
+        .into_any_element()
+}
+
+/// 消息流的中间层必须是 flex 容器:抽屉并排(h_flex)时,消息流侧若为 div,
+/// 内部气泡会拿不到宽度被压成「一字一行」(测试 chat_long_bubbles 回归)。
+/// flex_1 + min_h_0 + w_full 让带 overflow_y_scroll 的 messages 拿到确定高度,
+/// 超长转录被裁剪在消息区内、不挤占 header / 输入行。
+pub(crate) fn chat_message_layer(messages: AnyElement) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .child(messages)
+        .into_any_element()
+}
+
+#[cfg(test)]
 pub(crate) fn chat_column(
     bg: Hsla,
     header: AnyElement,
     messages: AnyElement,
     input: AnyElement,
 ) -> AnyElement {
+    chat_column_with_drawer(bg, header, messages, input, None)
+}
+
+/// 聊天页展开 Context 抽屉时,消息流与抽屉并排共用中间层。消息流外面这层必须是
+/// flex 且 min_h_0 / min_w_0,内部 messages 的 flex_1 才拿得到确定高度(见
+/// `chat_message_layer`),也不会把抽屉挤出视口。无抽屉时走原布局,单测照旧。
+pub(super) fn chat_column_with_drawer(
+    bg: Hsla,
+    header: AnyElement,
+    messages: AnyElement,
+    input: AnyElement,
+    drawer: Option<AnyElement>,
+) -> AnyElement {
+    let middle = match drawer {
+        // 消息流侧复用与「无抽屉」完全相同的 chat_message_layer:两条分支若容器
+        // 结构不一致,展开抽屉时 messages(带 overflow_y_scroll)拿到的高度/裁剪
+        // 会不同,表现为顶部消息透到透明标签栏上叠字、且滚动异常(2026-11-19)。
+        Some(drawer) => h_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .child(chat_message_layer(messages))
+            .child(drawer)
+            .into_any_element(),
+        None => chat_message_layer(messages),
+    };
     v_flex()
         .flex_1()
         .min_w_0()
@@ -670,7 +745,7 @@ pub(crate) fn chat_column(
         .h_full()
         .bg(bg)
         .child(div().w_full().flex_shrink_0().child(header))
-        .child(div().flex_1().min_h_0().w_full().child(messages))
+        .child(middle)
         .child(div().w_full().flex_shrink_0().child(input))
         .into_any_element()
 }
@@ -750,15 +825,191 @@ impl Workbench {
         });
     }
 
-    /// 顶部工具条 + 标签栏 + 消息流 + 底部输入行,整页三明治。
-    pub(super) fn render_chat(&self, cx: &Context<Self>) -> AnyElement {
+    /// 顶部工具条 + 标签栏 + 消息流 + 底部输入行,整页三明治。`drawer` 由
+    /// `Render::render` 在有 `&mut Context` 的地方算好传进来(抽屉那套函数需要它)。
+    pub(super) fn render_chat(&self, cx: &Context<Self>, drawer: Option<AnyElement>) -> AnyElement {
         let theme = cx.theme();
-        chat_column(
+        chat_column_with_drawer(
             theme.background,
             self.render_chat_header(cx),
             self.render_chat_messages(cx),
             self.render_chat_input(cx),
+            drawer,
         )
+    }
+
+    /// 当前聊天会话是否展开了 Context 抽屉。以 `context_open` 里按会话 key
+    /// 记忆的展开态为准:chevron 一点击就把状态写进去,下一帧即生效。
+    /// 旧实现要求 `self.detail` 恰好是来源会话且 `detail.context.open`,而
+    /// `toggle` 首次展开走 `open_detail`,一旦 store 里查不到该历史会话就静默
+    /// return、detail 不变,抽屉永远展不开、chevron 也不翻转(点了没反应)。
+    pub(super) fn chat_context_open(&self) -> bool {
+        let Some(key) = self.chat.set.active().source_key.as_deref() else {
+            return false;
+        };
+        self.context_open.get(key).copied().unwrap_or(false)
+    }
+
+    /// 聊天页 chevron:按会话 key 幂等翻转 `context_open` 展开记忆,下一帧即
+    /// 生效(不再依赖 detail 是否加载成功)。首次展开时按需把来源会话的只读
+    /// 详情加载进 `self.detail`,复用详情页 Files/Diff/Preview 抽屉(含 code_refs)。
+    /// `open_detail` 会从同一份 `context_open` 恢复 `detail.context.open`,状态一致。
+    fn toggle_chat_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.chat.set.active().source_key.clone() else {
+            return;
+        };
+        let open = !self.context_open.get(&key).copied().unwrap_or(false);
+        self.context_open.insert(key.clone(), open);
+        // 若 detail 已经是这条来源会话,同步它的 context.open,让详情页与抽屉
+        // 内容状态一致;否则尝试加载(取不到时 open_detail 会静默 return,但
+        // 展开槽位/chevron 仍由 context_open 驱动,不会「点了没反应」)。
+        let matches = self.detail.as_ref().is_some_and(|d| d.meta.key == key);
+        if matches {
+            if let Some(detail) = &mut self.detail {
+                detail.context.open = open;
+                detail.msg_list.remeasure();
+            }
+        } else if open {
+            self.open_detail(&key, None, window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 绑定项目对话框:聊天页没有现成 detail 时先按 source_key 加载一份,
+    /// 之后复用详情页的对话框与 `apply_project_binding` 写入路径。
+    fn open_chat_bind_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(key) = self.chat.set.active().source_key.clone() else {
+            return;
+        };
+        if !self.detail.as_ref().is_some_and(|d| d.meta.key == key) {
+            self.open_detail(&key, None, window, cx);
+        }
+        self.open_bind_dialog(window, cx);
+    }
+
+    /// 聊天正文里点文件链接 / 改动卡 Diff 的统一落点:在**应用内**展开右侧项目
+    /// 上下文抽屉并选中该文件,替代系统文件管理器。`path` 是与 `detail.context.selected`
+    /// 同一套的路径字符串(`context_preview` / `context_diff` 会再解析一次)。
+    /// 详情页的三页(Files/Diff/Preview)能力直接复用,聊天页只负责把点击路由过来。
+    fn open_chat_file(
+        &mut self,
+        path: String,
+        tab: ContextTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.chat.set.active().source_key.clone() else {
+            // 纯新建对话没有项目归属,抽屉无内容可展示。
+            return;
+        };
+        // 先写展开记忆:open_detail 会从同一份 context_open 恢复 detail.context.open,
+        // chat_context_open() 也以它为准(上一轮修「点了没反应」),保证抽屉必展开。
+        self.context_open.insert(key.clone(), true);
+        let matches = self.detail.as_ref().is_some_and(|d| d.meta.key == key);
+        if !matches {
+            // detail 未就绪/指向别处:按需加载来源会话(异步),open_detail 同步把
+            // self.detail 置为 loading,随后设 selected/tab 不会被异步回调重置。
+            self.open_detail(&key, None, window, cx);
+        }
+        if let Some(detail) = &mut self.detail {
+            if detail.meta.key == key {
+                detail.context.open = true;
+                detail.context.selected = Some(path);
+                detail.context.tab = tab;
+                detail.msg_list.remeasure();
+            }
+        }
+        cx.notify();
+    }
+
+    /// 顶部工具条里的项目入口:可点 chip(在文件管理器打开目录)、Context 抽屉
+    /// chevron、以及 Bind project / Copy absolute path 菜单。只对「从历史派生」
+    /// 的会话显示——纯新建对话没有项目归属。文案全部复用详情页已有 key。
+    fn render_chat_project_controls(&self, cx: &Context<Self>) -> Vec<AnyElement> {
+        let session = self.chat.set.active();
+        if session.source_key.is_none() {
+            return Vec::new();
+        }
+        let theme = cx.theme();
+        let usable = context_project_usable(&session.source_project_path);
+        let chip = project_badge(
+            "chat-project",
+            if usable {
+                session.source_project_path.as_str()
+            } else {
+                ""
+            },
+            if usable {
+                session.source_project_name.clone()
+            } else {
+                t("Unknown project").to_string()
+            },
+            theme,
+        );
+        let open = self.chat_context_open();
+        let toggle_entity = cx.entity().clone();
+        let toggle = div()
+            .id("chat-context-toggle")
+            .flex_shrink_0()
+            .size(zpx(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(RADIUS_BADGE)
+            .cursor_pointer()
+            .text_color(theme.muted_foreground)
+            .hover(|style| style.bg(theme.muted))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(if open {
+                    t("Hide project context")
+                } else {
+                    t("Show project context")
+                })
+                .build(window, cx)
+            })
+            .on_click(move |_, window, cx| {
+                toggle_entity.update(cx, |this: &mut Workbench, cx| {
+                    this.toggle_chat_context(window, cx);
+                });
+            })
+            .child(
+                icon(if open {
+                    "icons/chevron-down.svg"
+                } else {
+                    "icons/chevron-right.svg"
+                })
+                .with_size(zpx(12.)),
+            )
+            .into_any_element();
+        let bind_entity = cx.entity().clone();
+        let path = session.source_project_path.clone();
+        let more = Button::new("chat-project-more")
+            .ghost()
+            .small()
+            .rounded(RADIUS_BUTTON)
+            .icon(icon("icons/more-horizontal.svg").with_size(zpx(14.)))
+            .dropdown_menu(move |menu, _, _| {
+                let bind_entity = bind_entity.clone();
+                let path = path.clone();
+                menu.min_w(zpx(210.))
+                    .item(
+                        PopupMenuItem::new(t("Bind project"))
+                            .icon(icon("icons/folder.svg").with_size(zpx(15.)))
+                            .on_click(move |_, window, cx| {
+                                bind_entity.update(cx, |this: &mut Workbench, cx| {
+                                    this.open_chat_bind_dialog(window, cx);
+                                });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t("Copy absolute path"))
+                            .icon(icon("icons/copy.svg").with_size(zpx(15.)))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                            }),
+                    )
+            });
+        vec![chip, toggle, more.into_any_element()]
     }
 
     /// header = 工具条(Agent/模型/设置/清空) + 下面一行多会话标签。
@@ -911,6 +1162,7 @@ impl Workbench {
             .gap(SPACE_SM)
             .px(SPACE_LG)
             .py(SPACE_SM)
+            .bg(theme.background)
             .border_b_1()
             .border_color(theme.border)
             .child(
@@ -923,6 +1175,7 @@ impl Workbench {
             .child(agent_dd)
             .child(model_dd)
             .child(div().flex_1())
+            .children(self.render_chat_project_controls(cx))
             .child(
                 Button::new("chat-settings")
                     .ghost()
@@ -950,6 +1203,7 @@ impl Workbench {
         v_flex()
             .w_full()
             .flex_shrink_0()
+            .bg(theme.background)
             .child(toolbar)
             .child(self.render_chat_tabs(cx))
             .into_any_element()
@@ -966,6 +1220,7 @@ impl Workbench {
             .gap(SPACE_SM)
             .px(SPACE_LG)
             .py(SPACE_SM)
+            .bg(theme.background)
             .border_b_1()
             .border_color(theme.border)
             .child(
@@ -1020,13 +1275,29 @@ impl Workbench {
         let theme = cx.theme();
         let session = self.chat.set.active();
         let scroll = self.chat.active_scroll();
-        // 外层定高(flex_1 + min_h_0 + relative),内层滚动容器才能拿到确定高度,
-        // 否则 overflow_y_scroll 会把底部输入行挤出视口
+        let layout_key = chat_layout_key(
+            theme.mode.is_dark(),
+            crate::ui_zoom::percent(),
+            f32::from(self.viewport_width),
+        );
+        // 外层定高(flex_1 + min_h_0 + w_full),内层滚动容器才能拿到确定高度,
+        // 否则 overflow_y_scroll 会把底部输入行挤出视口。id 带 session_id:
+        // 每个会话独立 element state,切换页签不复用上一会话的滚动 offset/bounds
+        // (历史派生会话消息超长、offset 大,全局 id 复用会把 header 顶掉,
+        // 2026-11-19 录屏)。layout_key 让宽度/主题/缩放变化时重新解析,避免
+        // TextView 复用旧行高造成叠显。
         let mut col = v_flex()
-            .id("chat-messages")
+            .id(SharedString::from(format!(
+                "chat-messages-{}-{layout_key}",
+                session.id
+            )))
             .flex_1()
             .min_h_0()
+            .min_w_0()
             .w_full()
+            // 这里不加不透明 bg:滚动区是 header 的兄弟且后绘制,加 bg 后一旦
+            // bounds 与 header 重叠会把整条工具条/标签栏盖没。gpui 会用
+            // content_mask 把滚动内容裁剪在自身 bounds 内,无需 relative。
             .p(SPACE_LG)
             .gap(SPACE_MD)
             .overflow_y_scroll()
@@ -1052,8 +1323,17 @@ impl Workbench {
                     ),
             );
         } else {
+            let (host, project_path) = (&session.source_host, &session.source_project_path);
             for (i, m) in session.messages.iter().enumerate() {
-                col = col.child(self.chat_bubble(session.id, i, m, cx));
+                col = col.child(self.chat_bubble(
+                    session.id,
+                    i,
+                    m,
+                    host,
+                    project_path,
+                    &layout_key,
+                    cx,
+                ));
             }
             if session.sending {
                 col = col.child(
@@ -1083,18 +1363,66 @@ impl Workbench {
         col.vertical_scrollbar(scroll).into_any_element()
     }
 
+    /// 聊天正文 / 工具输出里点文件链接的统一落点。优先在应用内打开右侧项目
+    /// 上下文抽屉并切到 Preview(替代系统文件管理器);外链、远程、目录、不存在
+    /// 的路径回退到 `open_session_href` 的原有行为,详情页不受影响。
+    fn handle_chat_link_click(
+        entity: &Entity<Workbench>,
+        href: &str,
+        remote: bool,
+        project_path: &str,
+        window: &mut Window,
+        cx: &mut gpui::App,
+    ) {
+        let Some(path) = crate::markdown_links::chat_file_path(href, remote, project_path) else {
+            crate::markdown_links::open_session_href(href, remote, project_path, window, cx);
+            return;
+        };
+        entity.update(cx, |this, cx| {
+            this.open_chat_file(path, ContextTab::Preview, window, cx);
+        });
+    }
+
+    /// 助手 Markdown 正文的链接回调:只放行左键/中键/键盘激活,点击走应用内打开。
+    fn chat_linked_view(
+        view: TextView,
+        host: &str,
+        project_path: &str,
+        entity: Entity<Workbench>,
+    ) -> TextView {
+        let remote = !host.is_empty();
+        let project = project_path.to_string();
+        view.on_link_click(move |href, event, window, cx| {
+            let activate = match event {
+                gpui::ClickEvent::Mouse(click) => matches!(
+                    click.up.button,
+                    gpui::MouseButton::Left | gpui::MouseButton::Middle
+                ),
+                gpui::ClickEvent::Keyboard(_) => true,
+                gpui::ClickEvent::Touch(click) => !click.long_press,
+            };
+            if !activate {
+                return;
+            }
+            Self::handle_chat_link_click(&entity, href, remote, &project, window, cx);
+        })
+    }
+
     fn chat_bubble(
         &self,
         session_id: u64,
         i: usize,
         m: &ChatMessage,
+        host: &str,
+        project_path: &str,
+        layout_key: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
         // 工具过程(思考/命令调用/命令输出):全宽等宽卡片,和普通对话气泡区分开,
         // 让"命令执行输出"在聊天窗口里一眼可见、可复制。
         if m.kind == ChatMessageKind::Tool {
-            let tool_card = v_flex()
+            let mut tool_card = v_flex()
                 .w_full()
                 .px(SPACE_MD)
                 .py(SPACE_SM)
@@ -1117,6 +1445,38 @@ impl Workbench {
                         .text_color(theme.foreground)
                         .child(m.content.clone()),
                 );
+            // 工具输出里的裸路径做成可点 chip：正文保持纯文本，不把命令输出
+            // 丢给 Markdown 解析器（`#`、缩进等会被当成语法）。
+            let chips = crate::markdown_links::session_path_chips(&m.content, 6);
+            if !chips.is_empty() {
+                let remote = !host.is_empty();
+                let project = project_path.to_string();
+                let link_entity = cx.entity().clone();
+                tool_card = tool_card.child(h_flex().flex_wrap().gap(zpx(4.)).children(
+                    chips.into_iter().enumerate().map(|(j, (label, href))| {
+                        let p = project.clone();
+                        let entity = link_entity.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "chat-tool-path-{session_id}-{i}-{j}-{layout_key}"
+                            )))
+                            .px(zpx(6.))
+                            .py(zpx(2.))
+                            .rounded(RADIUS_BADGE)
+                            .bg(theme.muted.opacity(0.6))
+                            .text_size(FONT_CAPTION)
+                            .text_color(theme.foreground)
+                            .cursor_pointer()
+                            .hover(|style| style.bg(theme.secondary_hover))
+                            .on_click(move |_, window, cx| {
+                                Self::handle_chat_link_click(
+                                    &entity, &href, remote, &p, window, cx,
+                                );
+                            })
+                            .child(label)
+                    }),
+                ));
+            }
             return h_flex().w_full().child(tool_card).into_any_element();
         }
         let is_user = m.role == ChatRole::User;
@@ -1126,21 +1486,34 @@ impl Workbench {
             theme.muted.opacity(0.5)
         };
         let content: AnyElement = if is_user {
-            div()
-                .text_size(FONT_CAPTION)
-                .text_color(theme.foreground)
-                .child(m.content.clone())
-                .into_any_element()
+            chat_user_content(m.content.clone().into(), theme.foreground)
         } else {
-            TextView::markdown(
-                SharedString::from(format!("chat-msg-{session_id}-{i}")),
-                m.content.clone(),
+            let view = TextView::markdown(
+                SharedString::from(format!("chat-msg-{session_id}-{i}-{layout_key}")),
+                crate::markdown_links::linkify_shared(m.content.clone().into()),
             )
-            .selectable(true)
-            .into_any_element()
+            .selectable(true);
+            // 聊天页正文链接应用内打开(右侧项目上下文抽屉 Preview);外链/远程/
+            // 目录仍回退系统行为。TextView 不支持行内 chip,链接走 Markdown 渲染。
+            // 外层给一个确定宽度的容器:TextView 按内容固有宽度测量行高,长段落
+            // 不被约束时会按错误的行数排版,渲染出来就与相邻行叠显。
+            div()
+                .w_full()
+                .min_w_0()
+                .child(Self::chat_linked_view(
+                    view,
+                    host,
+                    project_path,
+                    cx.entity().clone(),
+                ))
+                .into_any_element()
         };
         let bubble = v_flex()
+            .id(SharedString::from(format!(
+                "chat-bubble-{session_id}-{i}-{layout_key}"
+            )))
             .max_w(relative(0.85))
+            .min_w_0()
             .px(SPACE_MD)
             .py(SPACE_SM)
             .rounded(RADIUS_KBD)
@@ -1171,6 +1544,7 @@ impl Workbench {
         v_flex()
             .w_full()
             .flex_shrink_0()
+            .bg(theme.background)
             .px(SPACE_LG)
             .py(SPACE_MD)
             .gap(SPACE_SM)

@@ -195,6 +195,70 @@ macOS 不设置横跨三栏的自定义 header。主窗口透明标题栏高 44p
 
 emoji 不再承担界面或正文结构图标职责。
 
+### 项目上下文与代码预览（2026-11-18，已落地；未做项见清单）
+
+本节记录设计约定与落地状态；代码是唯一真相，实现见 `workbench.rs` 末尾的 `ContextPanel` / `impl Workbench`、`markdown_links.rs` 与 `hindsight-core/src/code_refs.rs`。设计判断：**以会话阅读面为主时，项目是会话的一个可点击属性，不是窗口的容器；代码以 diff 与预览进入对话流，而不是让人跳去另一个编辑器**。因此不新增第四栏、不做 IDE 侧边栏、不引入输入框，Hindsight 仍是只读会话资料库——`Apply` / `Reject` 一类写操作属于 agent 侧，本应用一律不出现；写入仍由原 agent 或编辑器完成，北极星仍是「几秒找回一段对话」。
+
+#### 定位与边界
+
+- 稳定三栏、阅读面 720px 最大宽度与居中不变。Context 是阅读区右缘的可折叠抽屉，**默认收起**；展开时与阅读面同处 `popover` 材质、用 hairline 分隔、零投影，正文按剩余宽度重新居中并仍取 720px 上限，抽屉宽度按阅读区宽度取 180 / 220 设计稿像素两档（窄窗口 180，其余 220，随缩放等比放大），始终给 720px 阅读宽度留足空间。
+- 详情头的项目 badge 已可点击并在文件管理器打开项目目录（见「详情头部」），语义保持不变；本节只补「在会话内展开项目、读到文件内容」。不另做项目卡片，不堆叠分支／时间／重复图标（沿用「资料库侧栏」同一约束）。
+- `project_path` 为空、指向不存在目录或指向 agent 自动生成的空会话目录（如 CodeBuddy 的 `~/CodeBuddy/<时间戳>`、缺工作区路径的 Cursor IDE 老会话）时，**显式显示 `Unknown project` 并提供 `Bind project`**，不静默挂到空目录。绑定只写 Hindsight 自有库，绝不写原始 agent 数据目录（实现守则）。UI 文案英文为源，译文走 i18n。
+
+#### 信息结构
+
+- 项目身份唯一来源是 `SessionMeta.project_path` / `project_name`（`models.rs:292`）与 `ProjectInfo`（`models.rs:566`）；侧栏 Projects 分组、Insights 的 Projects 榜单、MCP `hindsight_list_projects` 与 CLI `projects` 共用同一口径。
+- 新增 `SessionCodeRef`（会话内引用的源码路径 + 行号 + 来源：正文 / 工具 Input·Output / diff），与现有 `SessionFileRef`（`models.rs:484`，指向转录文件本体）严格区分，不复用、不混名。只在打开详情时按需解析，不进全库索引、不改 FTS5 口径。
+- 路径解析统一走 `markdown_links.rs` 已有的 `resolve_link`（以 `project_path` 为基准解相对路径），沿用该文件首行原则：路径归属来自会话，绝不在本机按同名文件推断；只做存在性校验，读不到就走不可用态。
+- 同一轮助手回复里的文件改动聚成一张 changeset（变更卡），按文件折叠，带 `+/-` 与行号；**只读**，只有 `Expand` / `Copy` / `Reveal in File Manager`。
+
+#### 交互规格
+
+- 项目 chip：单击仍是 `Reveal in File Manager`，旁边一个 chevron 展开／收起抽屉；`…` 菜单放 `Bind project` / `Copy absolute path`。展开状态按会话分别记忆，与 Thinking、工具调用各自保存、互不连带。
+- 路径 chip：`TextView` 没有行内自定义节点渲染器，正文路径改由 `markdown_links::with_session_links` 接管（跨平台可点，单击在文件管理器打开；规格里「不跳窗口的 peek」由抽屉 Files 列表承担）；工具调用卡里的路径仍用 `diff_view::file_edit_view` 的现有标题行，未改成 chip。可点击的路径清单在抽屉 Files：`RADIUS_BADGE` 圆角、muted hover、完整路径 tooltip，单击在 Preview 里 peek；`Reveal in File Manager` / `Copy absolute path` 走详情头与 `…` 菜单。
+- 抽屉三态 `Files / Diff / Preview`，栏头沿用 `⌘K` 三栏语言（纯文字、当前栏前景色 + 2px 线、其余 muted），不用分段控件、不加边框盒、不新增图标职责。
+- Files 默认**不展示完整文件树**：只列「本会话引用过的文件 + 最近改动 + 用户 pin 的目录」，两级折叠，`Browse all` 才展开全树；行沿用分组项 26px / Caption 12 / `folder.svg`，不加彩色标识。
+- Diff / Preview 复用「对话阅读面」代码块规格（`muted` 底、`border` 描边、8px 圆角、tree-sitter 明暗 theme 显式选择且 id 带模式）；变更卡的 `+/-` 行首与行底若需着色，先在 `theme.rs` 增加语义 token，禁止颜色字面量。工具调用继续用低强调折叠卡与 600 字符上限，不引入嵌套滚动区。
+- 目录不存在、文件不可读或远程会话：沿用详情空态形制（陈述状态 + 一句可执行动作），远程保持既有 "Remote sessions are read-only" 提示，不弹模态框、不退化成空白阅读面。
+- 不引入默认 `Open In` 选择；`Open in Editor` 若要做，单列决策，沿用平台默认打开方式。
+
+#### 实现清单（2026-11-18 核对）
+
+**P0 — 先解决「点不到项目」**
+
+- [x] `project_path` 缺失／失效时详情头显示 `Unknown project` + `Bind project`，绑定结果只落 Hindsight 库；侧栏 Projects、Insights Projects 榜单、MCP / CLI 口径同步。（`Store::set_project_binding` / `project_binding`，所有列出会话的 SQL 用 `COALESCE` 叠加；空目录由 `context_project_usable` 判为不可用）
+- [x] 详情头项目 badge 点击语义不变，新增 chevron 展开／收起 Context 抽屉，补齐键盘路径（Esc 优先关闭抽屉）、tooltip 与按会话记忆的展开状态。
+- [x] `markdown_links.rs` 的 `with_session_links` 扩到 Windows / Linux，Windows 优先验证；新增 3 个盘符路径用例，`Remote` / `Unavailable` 行为不变。
+- [x] 正文链接跨平台可点；抽屉 Files 列表里的路径可点击并在 Preview 中 peek。**未做**：`TextView` 内没有行内 chip，工具调用卡里的路径未改成 chip（组件限制，见「交互规格」）。
+
+**P1 — 在聊天里看代码**
+
+- [x] 新增 `SessionCodeRef`（`hindsight-core/src/code_refs.rs`），按需从正文、工具 Input/Output、diff 路径提取去重；只读存在性校验，不写索引。
+- [x] Context 抽屉 Files / Diff / Preview 三态；Files 默认上下文驱动列表 + `Browse all`，Diff 复用 `diff_view::file_edit_view` 且只读，Preview 复用代码块规格。
+- [x] `Copy absolute path` / `Reveal in File Manager` 复用 `ui::show_in_fm()` 与 `services::terminal::open_in_file_manager`，不新增写操作；绑定对话框是唯一写点，且只写 `user_data`。
+- [x] 聊天窗口 `Page::Chat` 同源接入（2026-11-19）：派生会话把 `project_path` / `project_name` / `host` 快照进 `ChatSessionData`（旧 JSON 缺字段回落空串，`Bind project` 成功后同步刷新），assistant 正文的 Markdown 链接走 `with_session_links`；顶部工具条加可点项目 chip、Context 抽屉 chevron 与 `…` 菜单（`Bind project` / `Copy absolute path`）。抽屉复用详情页同一份 `ContextPanel`，首次展开时按需 `open_detail` 加载来源会话；纯新建对话没有项目归属，不显示这些控件。仍不做 `TextView` 行内 chip（组件限制）。
+
+**P2 — 回溯与一致性**
+
+- [x] 变更卡按文件折叠并可从消息跳到对应代码；与 `⌘K` 命中直达消息的 `seq` 契约对齐。（2026-11-19 落地，见下方「迭代二」；**未做**：片段 diff 没有真实行号，编辑器跳转仍只能文件级定位）
+- [x] 界面缩放 100 / 110 / 125 / 150% 下抽屉宽度、行高、代码块等比放大（`zpx`）；浅色与深色由 theme token；最小窗口 940 × 620 下抽屉取 180px。**未做**：逐档视觉验收（见「验收补充」）。
+- [x] MCP `hindsight_get_session` / CLI `show` 默认不暴露 `SessionCodeRef`，保持只读契约最小面。
+
+**迭代二（2026-11-19）— 审阅回路与正文残留**
+
+- [x] 裸路径 linkify：`markdown_links.rs` 在渲染前把 `DESIGN.md:198` / `src/foo.rs:12` 一类裸路径改写成 Markdown 链接，代码块、行内代码、已有链接 destination、autolink、URL、版本号、普通裸词一律不改写；点击归属只走 `resolve_link` / `open_session_href`，渲染期不探测磁盘。详情页 `markdown_body` 与聊天页 assistant 正文共用，聊天页工具输出另给去重的路径 chip。Windows 盘符归一化成 `C:/...`，UNC 保留反斜杠语义并百分号编码。
+- [x] changeset 卡：`changes::collect_message_groups` 按 `path_key` 把同一轮助手回复里所有工具调用的文件改动归组（保持首次出现顺序），`tool_cluster` 顶部渲染一张按文件折叠的卡，单文件默认展开、多文件默认收起，折叠态按会话记在 `DetailState.edit_file_toggles`。工具明细里不再把同一份 diff 画第二遍。
+- [x] 消息 ↔ 代码：卡上每个文件行的 `Diff` 按钮打开 Context 抽屉并选中该文件的 Diff 页（`focus_context_diff`）；抽屉 Files 每行新增 `Jump to message`，用 `SessionCodeRef.seq` / `msg_ix` 复用 `jump_to_change` 的高亮与滚动，与 ⌘K 同一套落点逻辑。
+- [x] `seq` 契约：`PaletteTarget::Session.seq` 改为 `Option<i64>`，标题命中（`db` 里记占位 `seq=0`）不再伪装成消息级跳转而误触发 `leave_cleanup` / 列表同步 / 消息高亮。
+- [x] 正文叠显：详情页正文 `TextView` 的 id 加上 `detail_layout_key`（抽屉展开、改动面板、深浅色、缩放档位、阅读宽度 32px 分桶），与聊天页 `chat_layout_key` 同一套做法。抽屉展开会改变正文可用宽度，id 不变时 `TextView` 复用旧测量结果，长段落出现残影与行叠显。
+
+#### 验收补充
+
+- [x] 自动化回归（2026-11-19 迭代二后）：`cargo check --workspace --all-targets`、`cargo build --workspace`、`cargo build --release -p hindsight`、`cargo test --workspace`（core lib 311 / db_roundtrip 48 / adapter 122 / cli 20 / scanner 54 / skills 13，UI 86 passed / 0 failed / 2 ignored，含 `message_groups_merge_the_same_file_across_calls_in_first_seen_order`、`changeset_folds_one_file_open_and_many_files_closed`、`detail_layout_key_tracks_drawer_zoom_theme_and_width`、`title_hits_do_not_fake_a_seq_message_jump`、`linkify_escapes_label_markdown_and_normalizes_windows_href`、`derived_session_project_snapshot_round_trips_and_tolerates_old_json`、`chat_context_drawer_keeps_long_transcript_and_input_separate`、i18n 的 `packs_have_no_keys_without_a_call_site` 与 ui 的 `bare_pixel_sizes_do_not_creep_back`）。改动文件单独过 `rustfmt --check`；调试版进程启动时若占用 `target/debug/Hindsight.exe`，先关闭该实例再构建。
+- [ ] **待人工视觉验收**：抽屉收起／展开、`Unknown project` 空态、变更卡、浅深色、150% 缩放；聊天页项目 chip / `…` 菜单 / 正文链接点击 / 抽屉并排布局；Refresh、`⌘K` 搜索跳转、resume、删除／废纸篓语义的界面级回归。
+- [x] 只读约束：抽屉与 `SessionCodeRef` 全程只读；唯一的写操作是 `Bind project` 写 Hindsight 自有 `user_data`，不碰 agent 数据目录与项目源码。项目文件读取失败在 Preview 里走既有不可用态，不影响会话正文显示。
+- 备注：仓库 HEAD 自带的 `cargo fmt --all --check` 有 69 处 rustfmt 差异（多在 `crates/hindsight-core/tests/*` 与 `settings.rs`），与本次改动无关；本次改动文件已单独格式化并通过检查。`cargo build -p hindsight` 已通过：本机 Hindsight.exe 被运行中的实例占用时，先把旧 exe 重命名为 `target/debug/Hindsight.exe.occupied` 再构建，进程不中断；该备份可自行删除。
+
 ### 空态
 
 详情空态是 360px 宽的阅读材质面：58px 图标圆面、Heading 16 主句和 Caption 12 说明，内边距 `SPACE_XXL`。

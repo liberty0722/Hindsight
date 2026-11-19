@@ -458,7 +458,12 @@ impl AgentAdapter for CodebuddyAdapter {
 
     fn parse_transcript(&self, r: &SessionFileRef) -> Result<ParsedTranscript> {
         let (meta, mut parsed) = self.parse(r, true)?;
-        attach_history(&mut parsed.messages, &r.file_path, self.home.as_deref(), &parsed.cwd);
+        attach_history(
+            &mut parsed.messages,
+            &r.file_path,
+            self.home.as_deref(),
+            &parsed.cwd,
+        );
         Ok(transcript_with_subagents(
             r,
             meta,

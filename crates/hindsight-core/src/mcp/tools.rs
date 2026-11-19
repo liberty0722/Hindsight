@@ -385,7 +385,9 @@ pub fn session_start_context(
             out.push_str(&format!("  last reply: \"{reply}\"\n"));
         }
     }
-    out.push_str("\nRead one with the hindsight_get_session tool, or run `hindsight-cli show <key>`.\n");
+    out.push_str(
+        "\nRead one with the hindsight_get_session tool, or run `hindsight-cli show <key>`.\n",
+    );
     Ok(Some(out))
 }
 
@@ -991,7 +993,9 @@ fn list_memories(ctx: &ToolContext, args: &Value) -> ToolResult {
             memory_ref(&d.key)
         ));
     }
-    out.push_str("\nRead one with hindsight_get_session using its hindsight://memory/… reference.\n");
+    out.push_str(
+        "\nRead one with hindsight_get_session using its hindsight://memory/… reference.\n",
+    );
     out.push_str(&index_note(ctx.store));
     Ok(out)
 }

@@ -571,6 +571,288 @@ fn user_data_survives_rebuild() {
     assert!(got.pinned, "重建后置顶丢失 = user_data 未独立");
 }
 
+/// 项目绑定读时叠加:所有列出/筛选/聚合会话的口径一致,解绑回落扫描值,且绝不写
+/// sessions(每次扫描按 cwd 覆盖 project_path),也不破坏同行的 favorite/pinned。
+#[test]
+fn project_binding_overlays_all_read_paths() {
+    let (_dir, store) = temp_store();
+    let a = meta("claude-code:bind-a", "会话A");
+    let b = meta("claude-code:bind-b", "会话B");
+    let body = [unit(0, Role::User, "bindprobe marker")];
+    store.write_session(&a, a.updated_at, &body).unwrap();
+    store.write_session(&b, b.updated_at, &body).unwrap();
+
+    let all = || SessionFilter {
+        limit: 20,
+        ..Default::default()
+    };
+
+    // 绑定前:两条都在扫描得到的 /tmp/proj
+    let (metas, total) = store.list_sessions(&all()).unwrap();
+    assert_eq!(total, 2);
+    assert!(metas.iter().all(|m| m.project_path == "/tmp/proj"));
+    assert_eq!(store.list_projects(false).unwrap().len(), 1);
+    assert_eq!(store.project_binding("claude-code:bind-a").unwrap(), None);
+
+    // 先置收藏/置顶,再绑定:UPSERT 不得覆盖 favorite/pinned
+    store
+        .set_user_data("claude-code:bind-a", Some(true), Some(true))
+        .unwrap();
+    store
+        .set_project_binding("claude-code:bind-a", Some(("/work/newproj", "newproj")))
+        .unwrap();
+    assert_eq!(
+        store.project_binding("claude-code:bind-a").unwrap(),
+        Some(("/work/newproj".into(), "newproj".into()))
+    );
+    assert_eq!(store.project_binding("claude-code:bind-b").unwrap(), None);
+
+    // get_session / list_sessions 读到叠加值,另一条会话不受影响
+    let got = store.get_session("claude-code:bind-a").unwrap().unwrap();
+    assert_eq!(got.project_path, "/work/newproj");
+    assert_eq!(got.project_name, "newproj");
+    assert!(got.favorite && got.pinned, "绑定不覆盖 favorite/pinned");
+
+    let (metas, _) = store.list_sessions(&all()).unwrap();
+    let ga = metas
+        .iter()
+        .find(|m| m.key == "claude-code:bind-a")
+        .unwrap();
+    let gb = metas
+        .iter()
+        .find(|m| m.key == "claude-code:bind-b")
+        .unwrap();
+    assert_eq!(ga.project_path, "/work/newproj");
+    assert_eq!(ga.project_name, "newproj");
+    assert_eq!(gb.project_path, "/tmp/proj");
+
+    // 项目筛选按叠加后的路径命中(push_session_filters)
+    let by_new = SessionFilter {
+        project_paths: vec!["/work/newproj".into()],
+        ..all()
+    };
+    let (hits, total) = store.list_sessions(&by_new).unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(hits[0].key, "claude-code:bind-a");
+    let by_old = SessionFilter {
+        project_paths: vec!["/tmp/proj".into()],
+        ..all()
+    };
+    let (hits, total) = store.list_sessions(&by_old).unwrap();
+    assert_eq!(total, 1);
+    assert_eq!(hits[0].key, "claude-code:bind-b");
+
+    // 标题词里含项目名的模糊筛选也走叠加后的名字
+    let by_name = SessionFilter {
+        title_query: Some("newproj".into()),
+        ..all()
+    };
+    let (hits, _) = store.list_sessions(&by_name).unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].key, "claude-code:bind-a");
+
+    // list_projects 聚合按叠加值分组
+    let projects = store.list_projects(false).unwrap();
+    assert_eq!(projects.len(), 2);
+    let newp = projects.iter().find(|p| p.path == "/work/newproj").unwrap();
+    assert_eq!(newp.name, "newproj");
+    assert_eq!(newp.session_count, 1);
+    assert_eq!(
+        projects
+            .iter()
+            .find(|p| p.path == "/tmp/proj")
+            .unwrap()
+            .session_count,
+        1
+    );
+
+    // 搜索(含项目筛选)同口径:正文命中里 session 的 project 也是叠加值
+    let (hits, _) = store
+        .search_with(
+            "bindprobe",
+            &SearchFilter {
+                project_paths: vec!["/work/newproj".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!hits.is_empty());
+    assert!(hits
+        .iter()
+        .all(|h| h.session.project_path == "/work/newproj"));
+    let (hits_old, _) = store
+        .search_with(
+            "bindprobe",
+            &SearchFilter {
+                project_paths: vec!["/tmp/proj".into()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(!hits_old.is_empty());
+    assert!(hits_old
+        .iter()
+        .all(|h| h.session.key != "claude-code:bind-a"));
+
+    // Insights 项目榜单/概览也按叠加值
+    let d = store
+        .insights(chrono::NaiveDate::from_ymd_opt(2026, 11, 18).unwrap())
+        .unwrap();
+    let names: Vec<&str> = d.projects.iter().map(|t| t.name.as_str()).collect();
+    assert!(names.contains(&"newproj"), "{names:?}");
+    assert!(names.contains(&"proj"), "{names:?}");
+    assert_eq!(d.project_count, 2);
+
+    // 再写一次(模拟扫描按 cwd 重写 sessions.project_path):绑定仍生效 —— 证明没写进 sessions
+    let mut rescanned = a.clone();
+    rescanned.project_path = "/scan/overwritten".into();
+    rescanned.project_name = "overwritten".into();
+    store
+        .write_session(&rescanned, rescanned.updated_at, &body)
+        .unwrap();
+    let got = store.get_session("claude-code:bind-a").unwrap().unwrap();
+    assert_eq!(got.project_path, "/work/newproj", "绑定不能被扫描重写");
+    assert!(got.favorite && got.pinned);
+
+    // 解绑回落扫描值(此刻 sessions 里是 /scan/overwritten),favorite/pinned 不动
+    store
+        .set_project_binding("claude-code:bind-a", None)
+        .unwrap();
+    assert_eq!(store.project_binding("claude-code:bind-a").unwrap(), None);
+    let got = store.get_session("claude-code:bind-a").unwrap().unwrap();
+    assert_eq!(got.project_path, "/scan/overwritten");
+    assert_eq!(got.project_name, "overwritten");
+    assert!(got.favorite && got.pinned, "解绑不破坏 favorite/pinned");
+    assert!(store
+        .list_projects(false)
+        .unwrap()
+        .iter()
+        .all(|p| p.path != "/work/newproj"));
+
+    // 反向:绑定先建 user_data 行(favorite/pinned 取默认 0),随后 set_user_data 不得冲掉绑定
+    store
+        .set_project_binding("claude-code:bind-b", Some(("/b", "b")))
+        .unwrap();
+    store
+        .set_user_data("claude-code:bind-b", Some(true), None)
+        .unwrap();
+    let gb = store.get_session("claude-code:bind-b").unwrap().unwrap();
+    assert_eq!(gb.project_path, "/b");
+    assert!(gb.favorite);
+    assert_eq!(
+        store.project_binding("claude-code:bind-b").unwrap(),
+        Some(("/b".into(), "b".into()))
+    );
+}
+
+/// 绑定在重建/重开/只读旁路/老库升级后都保留;逐列幂等迁移不报 duplicate column。
+#[test]
+fn project_binding_survives_rebuild_reopen_and_upgrade() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("binding.db");
+    let store = Store::open(&path).unwrap();
+    let m = meta("claude-code:keep", "保留绑定");
+    store.write_session(&m, m.updated_at, &[]).unwrap();
+    store
+        .set_user_data("claude-code:keep", Some(true), Some(false))
+        .unwrap();
+    store
+        .set_project_binding("claude-code:keep", Some(("/bound", "bound")))
+        .unwrap();
+
+    // rebuild_all 只删可派生表,user_data(含绑定)独立保留
+    store.rebuild_all().unwrap();
+    assert_eq!(
+        store.project_binding("claude-code:keep").unwrap(),
+        Some(("/bound".into(), "bound".into())),
+        "重建后绑定丢失"
+    );
+    // 会话被扫描器重新写回后绑定重新叠加
+    store.write_session(&m, m.updated_at, &[]).unwrap();
+    let got = store.get_session("claude-code:keep").unwrap().unwrap();
+    assert_eq!(got.project_path, "/bound");
+    assert_eq!(got.project_name, "bound");
+    assert!(got.favorite, "重建后 favorite 也保留");
+    assert!(!got.pinned);
+    drop(store);
+
+    // 关库重开:迁移幂等,绑定仍在
+    let store2 = Store::open(&path).unwrap();
+    assert_eq!(
+        store2.project_binding("claude-code:keep").unwrap(),
+        Some(("/bound".into(), "bound".into()))
+    );
+    assert_eq!(
+        store2
+            .get_session("claude-code:keep")
+            .unwrap()
+            .unwrap()
+            .project_path,
+        "/bound"
+    );
+    drop(store2);
+
+    // 只读旁路库(MCP/CLI)能开(NEWEST_COLUMN 闸门指向新列)且读到叠加值
+    let ro = Store::open_read_only(&path).unwrap();
+    assert_eq!(
+        ro.get_session("claude-code:keep")
+            .unwrap()
+            .unwrap()
+            .project_path,
+        "/bound"
+    );
+    drop(ro);
+
+    // 老库:user_data 只有旧四列。Store::open 逐列补 bound_*,不报 duplicate column
+    let old = dir.path().join("old.db");
+    {
+        let raw = rusqlite::Connection::open(&old).unwrap();
+        raw.execute_batch(
+            "CREATE TABLE user_data (session_key TEXT PRIMARY KEY, favorite INTEGER DEFAULT 0,
+             pinned INTEGER DEFAULT 0, updated_at INTEGER);
+             INSERT INTO user_data(session_key, favorite, pinned)
+               VALUES ('claude-code:legacy', 1, 1);",
+        )
+        .unwrap();
+    }
+    let upgraded = Store::open(&old).unwrap();
+    let legacy = meta("claude-code:legacy", "老库会话");
+    upgraded
+        .write_session(&legacy, legacy.updated_at, &[])
+        .unwrap();
+    let got = upgraded.get_session("claude-code:legacy").unwrap().unwrap();
+    assert!(got.favorite && got.pinned, "老 user_data 行被迁移改写");
+    upgraded
+        .set_project_binding("claude-code:legacy", Some(("/legacy-bound", "legacy")))
+        .unwrap();
+    let got = upgraded.get_session("claude-code:legacy").unwrap().unwrap();
+    assert_eq!(got.project_path, "/legacy-bound");
+    assert_eq!(got.project_name, "legacy");
+    assert!(got.favorite && got.pinned);
+    // 再开一次:逐列判不得重复 ALTER 报错(那会被当成坏库重建)
+    drop(upgraded);
+    let again = Store::open(&old).unwrap();
+    assert_eq!(
+        again
+            .get_session("claude-code:legacy")
+            .unwrap()
+            .unwrap()
+            .project_path,
+        "/legacy-bound"
+    );
+}
+
+/// code_refs 的公开 API 必须能从外部 crate(与 crates/hindsight 同一链接方式)按
+/// `hindsight_core::code_refs::...` 取用。这里在集成测试(独立 crate)里编译期验证签名。
+#[test]
+fn code_refs_public_api_is_reachable() {
+    use hindsight_core::code_refs::{collect, CodeRefSource, SessionCodeRef};
+    let messages: Vec<TranscriptMessage> = Vec::new();
+    let refs: Vec<SessionCodeRef> = collect(&messages, "/tmp/proj", "");
+    assert!(refs.is_empty());
+    let _: CodeRefSource = CodeRefSource::Diff;
+}
+
 #[test]
 fn list_sessions_filters_and_counts() {
     let (_dir, store) = temp_store();

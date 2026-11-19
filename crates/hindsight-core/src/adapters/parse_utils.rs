@@ -451,12 +451,18 @@ pub fn attach_history(
     home: Option<&std::path::Path>,
     cwd: &str,
 ) {
-    if !messages.iter().any(|m| m.tool_calls.iter().any(|c| !c.edits.is_empty())) {
+    if !messages
+        .iter()
+        .any(|m| m.tool_calls.iter().any(|c| !c.edits.is_empty()))
+    {
         return;
     }
     let path = std::path::Path::new(file_path);
     let Some(stem) = path.file_stem() else { return };
-    let derived = path.parent().and_then(std::path::Path::parent).and_then(std::path::Path::parent);
+    let derived = path
+        .parent()
+        .and_then(std::path::Path::parent)
+        .and_then(std::path::Path::parent);
     let Some(home) = home.or(derived) else { return };
     let dir = home.join("file-history").join(stem);
     let backups = crate::changes::read_file_history(path, &dir);

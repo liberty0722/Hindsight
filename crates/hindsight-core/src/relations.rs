@@ -46,9 +46,9 @@ const SKIP_DIRS: &[&str] = &[
 
 /// 只收这些扩展名(代码 + 配置 + 文档),避免把二进制和资源文件全读进内存
 const SOURCE_EXTS: &[&str] = &[
-    "lua", "py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "rs", "go", "java", "kt",
-    "swift", "c", "h", "cc", "cpp", "hpp", "cs", "rb", "php", "scala", "sh", "bat",
-    "ps1", "vue", "svelte", "json", "toml", "yaml", "yml", "md", "sql", "proto",
+    "lua", "py", "js", "jsx", "ts", "tsx", "mjs", "cjs", "rs", "go", "java", "kt", "swift", "c",
+    "h", "cc", "cpp", "hpp", "cs", "rb", "php", "scala", "sh", "bat", "ps1", "vue", "svelte",
+    "json", "toml", "yaml", "yml", "md", "sql", "proto",
 ];
 
 /// 单个文件最大读取字节数
@@ -411,14 +411,9 @@ pub fn infer_related(
             }
             // 文件名命中且标识符越靠前(越具体)得分越高
             let score = (if name_hit { 1000 } else { 0 }) + (identifiers.len() - rank);
-            let dominates = best
-                .get(&dedup)
-                .map_or(true, |(_, _, _, s)| score > *s);
+            let dominates = best.get(&dedup).map_or(true, |(_, _, _, s)| score > *s);
             if dominates {
-                best.insert(
-                    dedup.clone(),
-                    (f.path.clone(), id.clone(), name_hit, score),
-                );
+                best.insert(dedup.clone(), (f.path.clone(), id.clone(), name_hit, score));
             }
             if name_hit {
                 break;
@@ -485,7 +480,9 @@ pub fn build_symbol_index(project: &[ProjectFile], root: &str) -> Vec<SymbolDef>
 
 /// 大小写不敏感地剥掉前缀,返回原文切片(保留大小写)
 fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes()) {
+    if s.len() >= prefix.len()
+        && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -738,14 +735,23 @@ local counter = 1
         let related = infer_related(&ids, &project, &known, &root_s, 10);
         let because: Vec<(&str, &str)> = related
             .iter()
-            .map(|r| (r.path.rsplit('\\').next().unwrap_or(&r.path), r.because.as_str()))
+            .map(|r| {
+                (
+                    r.path.rsplit('\\').next().unwrap_or(&r.path),
+                    r.because.as_str(),
+                )
+            })
             .collect();
         assert!(
-            related.iter().all(|r| !r.path.contains("GetCoinPopupPanel.lua")),
+            related
+                .iter()
+                .all(|r| !r.path.contains("GetCoinPopupPanel.lua")),
             "changed file must be excluded: {because:?}"
         );
         assert!(
-            related.iter().any(|r| r.path.ends_with("ActivityConst.lua") && r.because == "ActivityConst"),
+            related
+                .iter()
+                .any(|r| r.path.ends_with("ActivityConst.lua") && r.because == "ActivityConst"),
             "{because:?}"
         );
         assert!(
@@ -819,7 +825,11 @@ local counter = 1
             ("end", None),
         ];
         for (line, want) in cases {
-            assert_eq!(definition_name(line), want.map(str::to_string), "line: {line}");
+            assert_eq!(
+                definition_name(line),
+                want.map(str::to_string),
+                "line: {line}"
+            );
         }
     }
 }

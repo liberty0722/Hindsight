@@ -17,7 +17,9 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::diff::MAX_EDIT_TEXT;
-use crate::models::{EditHunk, EditKind, FileEdit, MessageKind, Role, TranscriptMessage};
+use crate::models::{
+    EditHunk, EditKind, FileEdit, MessageKind, Role, ToolCallView, TranscriptMessage,
+};
 
 /// 一次改动在转录里的位置
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,6 +156,53 @@ pub fn collect(messages: &[TranscriptMessage], project_root: &str) -> Vec<FileCh
     // 稳定排序:同量的按首次出现先后
     out.sort_by_key(|f| (f.scratch, std::cmp::Reverse(f.added + f.removed)));
     out
+}
+
+/// 一条消息(同一轮助手回复)里的改动按文件归组,供阅读面画按文件折叠的 changeset 卡。
+/// key 与 `collect` / `path_key` 同源,保证消息卡、改动面板与上下文抽屉指向同一个文件;
+/// `edits` 里的 `(call_ix, edit_ix)` 指回这条消息的 `tool_calls`,UI 据此取回 `FileEdit`。
+/// 顺序按第一次出现,不按改动量重排——审阅时要顺着 agent 的操作顺序读。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MessageFileGroup {
+    /// 第一次出现时的原样路径
+    pub path: String,
+    pub key: String,
+    pub edits: Vec<(usize, usize)>,
+    pub added: usize,
+    pub removed: usize,
+    pub created: bool,
+    pub deleted: bool,
+}
+
+pub fn collect_message_groups(calls: &[ToolCallView], project_root: &str) -> Vec<MessageFileGroup> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, MessageFileGroup> = HashMap::new();
+    for (call_ix, call) in calls.iter().enumerate() {
+        for (edit_ix, edit) in call.edits.iter().enumerate() {
+            let key = path_key(&edit.path, project_root);
+            let entry = groups.entry(key.clone()).or_insert_with(|| {
+                order.push(key.clone());
+                MessageFileGroup {
+                    path: edit.path.clone(),
+                    key: key.clone(),
+                    edits: Vec::new(),
+                    added: 0,
+                    removed: 0,
+                    created: false,
+                    deleted: false,
+                }
+            });
+            entry.edits.push((call_ix, edit_ix));
+            entry.added += edit.added;
+            entry.removed += edit.removed;
+            entry.created |= edit.kind == EditKind::Create;
+            entry.deleted |= edit.kind == EditKind::Delete;
+        }
+    }
+    order
+        .into_iter()
+        .filter_map(|key| groups.remove(&key))
+        .collect()
 }
 
 /// 一轮里读过的一个文件
@@ -571,10 +620,12 @@ pub fn attach_file_history(messages: &mut [TranscriptMessage], backups: &[FileBa
     for (mi, m) in messages.iter().enumerate() {
         for (ci, call) in m.tool_calls.iter().enumerate() {
             for (ei, e) in call.edits.iter().enumerate() {
-                by_file
-                    .entry(path_key(&e.path, cwd))
-                    .or_default()
-                    .push((mi, ci, ei, m.timestamp.unwrap_or(0)));
+                by_file.entry(path_key(&e.path, cwd)).or_default().push((
+                    mi,
+                    ci,
+                    ei,
+                    m.timestamp.unwrap_or(0),
+                ));
             }
         }
     }
@@ -725,6 +776,48 @@ mod tests {
         }
     }
 
+    fn call(edits: Vec<FileEdit>) -> ToolCallView {
+        ToolCallView {
+            id: String::new(),
+            name: "Edit".into(),
+            input_preview: String::new(),
+            input: None,
+            output: None,
+            is_error: false,
+            child_id: None,
+            edits,
+        }
+    }
+
+    #[test]
+    fn message_groups_merge_the_same_file_across_calls_in_first_seen_order() {
+        let calls = vec![
+            call(vec![upd("src/a.lua", &[("x", "y")])]),
+            call(vec![upd("src/b.lua", &[("1", "2")])]),
+            call(vec![
+                upd("./src/a.lua", &[("y", "z")]),
+                create("src/new.lua", "hi\n"),
+            ]),
+        ];
+        let groups = collect_message_groups(&calls, r"D:\Proj");
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].path, "src/a.lua");
+        assert_eq!(groups[0].key, path_key("src/a.lua", r"D:\Proj"));
+        assert_eq!(groups[0].edits, vec![(0, 0), (2, 0)]);
+        assert_eq!((groups[0].added, groups[0].removed), (2, 2));
+        assert!(!groups[0].created && !groups[0].deleted);
+        assert_eq!(groups[1].path, "src/b.lua");
+        assert_eq!(groups[2].path, "src/new.lua");
+        assert!(groups[2].created);
+        assert_eq!(groups[2].edits, vec![(2, 1)]);
+    }
+
+    #[test]
+    fn message_groups_are_empty_without_edits() {
+        assert!(collect_message_groups(&[call(vec![])], r"D:\Proj").is_empty());
+        assert!(collect_message_groups(&[], r"D:\Proj").is_empty());
+    }
+
     fn msg(seq: i64, edits: Vec<FileEdit>) -> TranscriptMessage {
         let mut m: TranscriptMessage = serde_json::from_value(serde_json::json!({
             "seq": seq, "role": "assistant", "kind": "text", "text": "", "truncated": false,
@@ -783,7 +876,10 @@ mod tests {
     #[test]
     fn disk_file_is_rewound_to_session_start() {
         // 第 2 次把第 1 次加的调试行删掉、第 3 次给改名
-        let e1 = upd("f", &[("    DoBuy()\n", "    print(1)\n    Check()\n    DoBuy()\n")]);
+        let e1 = upd(
+            "f",
+            &[("    DoBuy()\n", "    print(1)\n    Check()\n    DoBuy()\n")],
+        );
         let e2 = upd("f", &[("    print(1)\n    Check()", "    Check()")]);
         let e3 = upd("f", &[("Check()", "CheckCoin()")]);
         let disk = "function Buy()\r\n    CheckCoin()\r\n    DoBuy()\r\nend\r\n";
@@ -797,7 +893,10 @@ mod tests {
 
     #[test]
     fn pure_deletion_cannot_be_rewound_but_snippets_still_chain() {
-        let e1 = upd("f", &[("    DoBuy()\n", "    print(1)\n    Check()\n    DoBuy()\n")]);
+        let e1 = upd(
+            "f",
+            &[("    DoBuy()\n", "    print(1)\n    Check()\n    DoBuy()\n")],
+        );
         let e2 = upd("f", &[("    print(1)\n", "")]);
         let disk = "function Buy()\n    Check()\n    DoBuy()\nend\n";
         let Merged::Snippets { hunks, .. } = merge(&[&e1, &e2], Some(disk)) else {
@@ -847,7 +946,8 @@ mod tests {
         assert!(e1.after.is_some());
         let e2 = upd("f", &[("k = 1", "k = 9")]);
         // 磁盘已被 git 还原
-        let Merged::Full { old, new, base, .. } = merge(&[&e1, &e2], Some("top\na = 1\nk = 1\n")) else {
+        let Merged::Full { old, new, base, .. } = merge(&[&e1, &e2], Some("top\na = 1\nk = 1\n"))
+        else {
             panic!("expected full merge");
         };
         assert_eq!(base, MergeBase::Snapshot);

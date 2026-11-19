@@ -123,7 +123,8 @@ mod tests {
 
     #[test]
     fn probe_parser_ignores_osc_title_before_record() {
-        let stdout = b"\x1b]0;Hindsight\x07\n__HINDSIGHT_CLI__\tomp\t/Users/loosheng/Library/pnpm/omp\n";
+        let stdout =
+            b"\x1b]0;Hindsight\x07\n__HINDSIGHT_CLI__\tomp\t/Users/loosheng/Library/pnpm/omp\n";
 
         let found = parse_probe_output(stdout, &["omp"]);
 

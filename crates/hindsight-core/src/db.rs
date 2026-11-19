@@ -83,7 +83,11 @@ CREATE TABLE IF NOT EXISTS user_data (
   session_key TEXT PRIMARY KEY,
   favorite    INTEGER DEFAULT 0,
   pinned      INTEGER DEFAULT 0,
-  updated_at  INTEGER
+  updated_at  INTEGER,
+  -- 会话的项目绑定(2026-11-18):只写 Hindsight 自有库,读时用 COALESCE 叠加到
+  -- sessions.project_* 上;空串/NULL = 未绑定回落扫描得到的项目。绝不 UPDATE sessions
+  bound_project_path TEXT,
+  bound_project_name TEXT
 );
 
 CREATE TABLE IF NOT EXISTS tombstones (
@@ -310,6 +314,16 @@ fn open_conn(path: &Path) -> Result<Connection> {
             )?;
         }
     }
+    // 项目绑定列(2026-11-18,老库平滑升级):逐列判,半途中断留下的半套列不得让下次
+    // 开库报 duplicate column(那会被 open_or_rebuild 当成坏库重建,把绑定连同收藏一起丢掉)
+    for column in ["bound_project_path", "bound_project_name"] {
+        if !table_has_column(&conn, "user_data", column)? {
+            conn.execute(
+                &format!("ALTER TABLE user_data ADD COLUMN {column} TEXT"),
+                [],
+            )?;
+        }
+    }
     if !table_has_column(&conn, "sessions", "parent_key")? {
         let tx = conn.transaction()?;
         tx.execute(
@@ -422,7 +436,7 @@ fn open_conn(path: &Path) -> Result<Connection> {
 /// 用它判断库够不够新。加了只读路径要读的新列就改这里,否则只读入口会放行老库、
 /// 深处查询才报 no such column;只有 GUI 读的表/列(如 hindsight_lookups)不算,否则
 /// 一次 GUI 侧的加表就让旁路二进制对所有老库拒开
-const NEWEST_COLUMN: (&str, &str) = ("memories", "source");
+const NEWEST_COLUMN: (&str, &str) = ("user_data", "bound_project_path");
 /// 最近一次迁移加的、只读读者会查的表(hindsight_list_memories 读 memories),与
 /// NEWEST_COLUMN 同一用途、同一维护规矩。可有可无的加速表不算:两字组表(messages_cjk)由只读读者
 /// 在查询时按库里记的切法版本判断能不能用(`cjk_index_ready`),用不了就照旧逐条 LIKE,不该因此拒开老库
@@ -1435,6 +1449,56 @@ impl Store {
         Ok(())
     }
 
+    /// 绑定/解绑一个会话的项目。绑定只落 `user_data`,**绝不 UPDATE sessions**——每次扫描
+    /// 的 `upsert_session` 都会用转录里的 cwd 覆盖 `sessions.project_path`,写进那里会被冲掉。
+    /// 读路径用 `COALESCE(NULLIF(u.bound_project_path,''), s.project_path)` 叠加(见
+    /// `PROJECT_PATH_EXPR`)。`Some((path, name))` 绑定,`None` 解绑(两列置 NULL → 回落扫描值)。
+    /// UPSERT 只动两列与 updated_at,不覆盖同行的 favorite / pinned。
+    pub fn set_project_binding(
+        &self,
+        session_key: &str,
+        project: Option<(&str, &str)>,
+    ) -> Result<()> {
+        let (path, name) = match project {
+            Some((p, n)) => (Some(p), Some(n)),
+            None => (None, None),
+        };
+        let conn = self.write.lock().unwrap();
+        conn.execute(
+            "INSERT INTO user_data(session_key, bound_project_path, bound_project_name, updated_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(session_key) DO UPDATE SET
+               bound_project_path = excluded.bound_project_path,
+               bound_project_name = excluded.bound_project_name,
+               updated_at = excluded.updated_at",
+            params![session_key, path, name, now_ms()],
+        )?;
+        Ok(())
+    }
+
+    /// 读回一个会话的项目绑定;未绑定(无行 / 两列 NULL / 路径为空)返回 None。
+    /// 供 UI 判断详情头该显示项目 badge 还是 `Unknown project` + `Bind project`。
+    pub fn project_binding(&self, session_key: &str) -> Result<Option<(String, String)>> {
+        let conn = self.read.lock().unwrap();
+        let row = conn
+            .query_row(
+                "SELECT bound_project_path, bound_project_name FROM user_data WHERE session_key = ?1",
+                params![session_key],
+                |r| {
+                    Ok((
+                        r.get::<_, Option<String>>(0)?,
+                        r.get::<_, Option<String>>(1)?,
+                    ))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(|(path, name)| {
+            // 路径是项目身份(list_projects/筛选按它分组);空路径视为未绑定
+            let path = path.filter(|p| !p.is_empty())?;
+            Some((path, name.unwrap_or_default()))
+        }))
+    }
+
     /// 应用级 KV 偏好(Open In 目标记忆等 UI 状态)。value 语义由调用方定
     /// (多为 json),不存在回 None
     pub fn pref_get(&self, key: &str) -> Option<String> {
@@ -2162,10 +2226,10 @@ impl Store {
         };
         let conn = self.read.lock().unwrap();
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT s.project_path, s.project_name, COUNT(*), MAX({root_updated}) AS activity
-             FROM sessions s
+            "SELECT {PROJECT_PATH_EXPR}, {PROJECT_NAME_EXPR}, COUNT(*), MAX({root_updated}) AS activity
+             FROM sessions s LEFT JOIN user_data u ON u.session_key = s.key
              WHERE {archived}{root_cond}
-             GROUP BY s.project_path ORDER BY activity DESC"
+             GROUP BY {PROJECT_PATH_EXPR} ORDER BY activity DESC"
         ))?;
         let rows = stmt.query_map([], |r| {
             Ok(ProjectInfo {
@@ -2678,6 +2742,7 @@ impl Store {
         // 内联多份的话谓词一漂移,总数就会与分桶/榜单悄悄不一致
         let prompt_rows = format!(
             "FROM messages m JOIN sessions s ON s.key = m.session_key
+             LEFT JOIN user_data u ON u.session_key = s.key
              WHERE s.archived = 0 AND m.role = 'user' AND m.sidechain_id IS NULL
                AND {OWN_SESSION} AND s.key IN canonical_sessions"
         );
@@ -2724,8 +2789,9 @@ impl Store {
             &format!(
                 "SELECT COUNT(*) FILTER (WHERE {OWN_SESSION}), COALESCE(SUM(s.tokens_used),0),
                         COALESCE(MIN(NULLIF(s.created_at,0)),0),
-                        COUNT(DISTINCT NULLIF(s.project_path,''))
-                 FROM sessions s WHERE s.archived = 0 AND s.key IN canonical_sessions"
+                        COUNT(DISTINCT NULLIF({PROJECT_PATH_EXPR},''))
+                 FROM sessions s LEFT JOIN user_data u ON u.session_key = s.key
+                 WHERE s.archived = 0 AND s.key IN canonical_sessions"
             ),
             [],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -2776,7 +2842,7 @@ impl Store {
         let mut prompts_by_model: HashMap<String, i64> = HashMap::new();
         let mut by_agent: HashMap<String, Vec<i64>> = HashMap::new();
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT s.agent_id, s.project_path, COALESCE(s.model,''),
+            "SELECT s.agent_id, {PROJECT_PATH_EXPR}, COALESCE(s.model,''),
                     CASE WHEN m.ts > 0 THEN date(m.ts/1000,'unixepoch','localtime') END d,
                     COUNT(*)
              {prompt_rows}
@@ -2829,7 +2895,8 @@ impl Store {
             let sql = format!(
                 "SELECT {display}, {group}, COUNT(*) FILTER (WHERE {OWN_SESSION}) AS own,
                         COALESCE(SUM(s.tokens_used),0)
-                 FROM sessions s WHERE s.archived = 0 AND s.key IN canonical_sessions{filter}
+                 FROM sessions s LEFT JOIN user_data u ON u.session_key = s.key
+                 WHERE s.archived = 0 AND s.key IN canonical_sessions{filter}
                  GROUP BY {group} ORDER BY own DESC, {display}"
             );
             let mut stmt = conn.prepare_cached(&sql)?;
@@ -2856,9 +2923,9 @@ impl Store {
         // 概览 project_count 按空 path 排除,榜单必须同谓词——按 name 滤会
         // 让页面一边数 0 一边列出 Unknown project(2026-08-27 Codex review)
         data.projects = usage(
-            "s.project_name",
-            "s.project_path",
-            " AND s.project_path != ''",
+            PROJECT_NAME_EXPR,
+            PROJECT_PATH_EXPR,
+            &format!(" AND {PROJECT_PATH_EXPR} != ''"),
             &prompts_by_project,
         )?;
         data.models = usage(
@@ -2942,7 +3009,7 @@ impl Store {
         }
         if !f.project_paths.is_empty() {
             filter_sql.push_str(&format!(
-                " AND s.project_path IN ({})",
+                " AND {PROJECT_PATH_EXPR} IN ({})",
                 placeholders(f.project_paths.len())
             ));
         }
@@ -2976,6 +3043,7 @@ impl Store {
             format!(
                 "SELECT m.session_key, m.seq, m.sidechain_id, m.role, m.ts, m.text
                  FROM messages m JOIN sessions s ON s.key = m.session_key
+                 LEFT JOIN user_data u ON u.session_key = s.key
                  WHERE 1 = 1{like_sql}{filter_sql}
                  ORDER BY m.ts DESC LIMIT ?"
             )
@@ -3003,6 +3071,7 @@ impl Store {
                  FROM {fts}
                  JOIN messages m ON m.id = {fts}.rowid
                  JOIN sessions s ON s.key = m.session_key
+                 LEFT JOIN user_data u ON u.session_key = s.key
                  WHERE {fts} MATCH ?{cjk_sql}{like_sql}{filter_sql}
                  ORDER BY bm25({fts}) * {RECENCY_BOOST} LIMIT ?"
             )
@@ -3042,6 +3111,7 @@ impl Store {
         let title_sql = if title_terms.unindexed() {
             format!(
                 "SELECT s.key, s.title FROM sessions s
+                 LEFT JOIN user_data u ON u.session_key = s.key
                  WHERE 1 = 1{like_sql}{filter_sql}
                  ORDER BY s.updated_at DESC LIMIT ?"
             )
@@ -3049,6 +3119,7 @@ impl Store {
             title_args.push(Box::new(fts_match_expr(&title_terms.trigram)));
             format!(
                 "SELECT t.key, s.title FROM titles_fts t JOIN sessions s ON s.key = t.key
+                 LEFT JOIN user_data u ON u.session_key = s.key
                  WHERE titles_fts MATCH ?{like_sql}{filter_sql}
                  ORDER BY bm25(titles_fts) * {RECENCY_BOOST} LIMIT ?"
             )
@@ -3115,8 +3186,18 @@ impl Store {
     }
 }
 
-const SESSION_COLS: &str =
-    "s.key, s.agent_id, s.native_id, s.title, s.project_path, s.project_name,
+// 项目绑定读时叠加:user_data 里绑定的项目优先,空串/NULL(未绑定)时回落扫描得到的
+// sessions.project_*。所有列出/筛选/聚合会话的 SQL 共用这一对表达式,保证侧栏、搜索、
+// Insights、MCP/CLI 口径一致;凡是引用它们的查询都必须带 `LEFT JOIN user_data u`。
+// 绑定只写自有库,绝不 UPDATE sessions(每次扫描会重写 project_path)。
+const PROJECT_PATH_EXPR: &str = "COALESCE(NULLIF(u.bound_project_path,''), s.project_path)";
+const PROJECT_NAME_EXPR: &str = "COALESCE(NULLIF(u.bound_project_name,''), s.project_name)";
+
+// SESSION_COLS / root_session_cols! 里内联的是与上面两个常量逐字相同的表达式(那里是
+// 纯字符串字面量,没法插值常量),改动时务必四处对齐。
+const SESSION_COLS: &str = "s.key, s.agent_id, s.native_id, s.title,
+    COALESCE(NULLIF(u.bound_project_path,''), s.project_path),
+    COALESCE(NULLIF(u.bound_project_name,''), s.project_name),
     s.git_branch, s.created_at, s.updated_at, s.message_count, s.tokens_used, s.model, s.source,
     s.archived, s.file_path, s.file_size, COALESCE(u.favorite,0), COALESCE(u.pinned,0), s.host";
 
@@ -3162,7 +3243,9 @@ macro_rules! tree_messages {
 macro_rules! root_session_cols {
     ($tree:ident) => {
         concat!(
-            "s.key, s.agent_id, s.native_id, s.title, s.project_path, s.project_name,
+            "s.key, s.agent_id, s.native_id, s.title,
+     COALESCE(NULLIF(u.bound_project_path,''), s.project_path),
+     COALESCE(NULLIF(u.bound_project_name,''), s.project_name),
      s.git_branch, s.created_at, ",
             tree_updated!($tree),
             ", ",
@@ -3258,7 +3341,7 @@ fn push_session_filters(
     }
     if !f.project_paths.is_empty() {
         wheres.push(format!(
-            "s.project_path IN ({})",
+            "{PROJECT_PATH_EXPR} IN ({})",
             placeholders(f.project_paths.len())
         ));
         for p in &f.project_paths {
@@ -3281,7 +3364,9 @@ fn push_session_filters(
         .map(str::trim)
         .filter(|q| !q.is_empty())
     {
-        wheres.push("(s.title LIKE ? ESCAPE '\\' OR s.project_name LIKE ? ESCAPE '\\')".into());
+        wheres.push(format!(
+            "(s.title LIKE ? ESCAPE '\\' OR {PROJECT_NAME_EXPR} LIKE ? ESCAPE '\\')"
+        ));
         let like = format!("%{}%", escape_like(q));
         args.push(Box::new(like.clone()));
         args.push(Box::new(like));

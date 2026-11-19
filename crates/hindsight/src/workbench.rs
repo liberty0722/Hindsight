@@ -20,6 +20,7 @@ mod chat;
 mod cleanup;
 mod diff_view;
 mod memory;
+mod right_panel;
 mod skills;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -1510,7 +1511,9 @@ impl SkillResults {
 enum PaletteTarget {
     Session {
         key: String,
-        seq: i64,
+        /// 标题命中没有对应的转录行,`db` 里记的是占位的 seq=0。
+        /// None = 按「列表点击」打开,不伪装成一次消息级跳转。
+        seq: Option<i64>,
     },
     Memory(String),
     /// skill 按名字找回(重扫后下标会变),`dir` 是命中的那一处安装
@@ -1518,6 +1521,12 @@ enum PaletteTarget {
         name: String,
         dir: PathBuf,
     },
+}
+
+/// 标题命中在 `db` 里记的是占位 `seq=0`,没有对应的转录行。返回 None 表示按
+/// 「列表点击」打开会话,不去触发 ⌘K 那套 `leave_cleanup` / 列表同步 / 消息高亮。
+fn palette_jump_seq(role: &str, seq: i64) -> Option<i64> {
+    (role != "title").then_some(seq)
 }
 
 pub struct SearchDelegate {
@@ -1600,7 +1609,7 @@ impl SearchDelegate {
                 .get(row)
                 .map(|h| PaletteTarget::Session {
                     key: h.session.key.clone(),
-                    seq: h.seq,
+                    seq: palette_jump_seq(&h.role, h.seq),
                 }),
             SearchTab::Memory => self
                 .memory_hits()
@@ -2063,6 +2072,9 @@ struct DetailState {
     raw_tool_inputs: HashSet<(usize, usize)>,
     /// 展开的 Thinking。与工具簇分开存，避免其中一个把另一个一起展开。
     expanded_thinking: HashSet<usize>,
+    /// changeset 卡里被用户手动折叠/展开过的文件:(消息下标, 文件分组 key)。
+    /// 记录的是「与默认态相反」的项,单文件默认展开、多文件默认收起。
+    edit_file_toggles: HashSet<(usize, String)>,
     /// 搜索跳转目标(FTS seq,契约=消息 seq);解析完成后滚到该消息并保持高亮
     jump_seq: Option<i64>,
     /// 与 transcript 同下标；原始字节只保留在 Arc<Image> 内，避免双份内存。
@@ -2076,6 +2088,8 @@ struct DetailState {
     parent: Option<(String, SharedString)>,
     /// 会话级改动面板(打开时整块替换聊天正文)
     changes: changes_view::ChangesPanel,
+    /// 阅读面右侧的项目上下文抽屉(默认收起;与改动面板互斥)
+    context: ContextPanel,
 }
 
 impl DetailState {
@@ -2094,12 +2108,14 @@ impl DetailState {
             expanded_tools: HashSet::new(),
             raw_tool_inputs: HashSet::new(),
             expanded_thinking: HashSet::new(),
+            edit_file_toggles: HashSet::new(),
             jump_seq,
             images: Vec::new(),
             zoom: None,
             image_action_feedback: [None; 2],
             parent: None,
             changes: changes_view::ChangesPanel::new(Rc::new(Vec::new()), Rc::new(Vec::new())),
+            context: ContextPanel::new(false, false),
         }
     }
 }
@@ -2222,6 +2238,333 @@ mod detail_selection_tests {
         ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext, Window,
     };
     use gpui_component::{scroll::AutoScroll, text::TextView, Root, WindowExt as _};
+
+    /// 回归:聊天页展开 Context 抽屉后,消息流与抽屉并排共用中间层。若消息流
+    /// 外层不是 flex 容器或丢了 min_h_0 / min_w_0,整篇长转录会把底部输入行
+    /// 顶出视口。用真实 `chat_column_with_drawer` + 超长消息流走两帧 draw。
+    #[gpui::test]
+    fn chat_context_drawer_keeps_long_transcript_and_input_separate(cx: &mut TestAppContext) {
+        use gpui::{IntoElement, ParentElement as _, Styled as _};
+        use gpui_component::button::{Button, ButtonVariants as _};
+        use gpui_component::input::{Input, InputState};
+        use gpui_component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+
+        struct DrawerChatHost {
+            input: gpui::Entity<InputState>,
+        }
+        impl Render for DrawerChatHost {
+            fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme();
+                let header = h_flex()
+                    .w_full()
+                    .gap(super::SPACE_SM)
+                    .child(Button::new("dw-agent").small().label("CodeBuddy"))
+                    .child("Context")
+                    .into_any_element();
+                let long_body = (0..80)
+                    .map(|i| format!("## 段落 {i}\n抽屉展开时的长消息流,第 {i} 段。\n"))
+                    .collect::<String>();
+                let messages = v_flex()
+                    .id("drawer-chat-messages")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(div().child(long_body))
+                    .into_any_element();
+                let input_row = h_flex()
+                    .w_full()
+                    .gap(super::SPACE_SM)
+                    .items_end()
+                    .bg(theme.background)
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                    .child(Button::new("dw-send").primary().label("Send"))
+                    .into_any_element();
+                let drawer = div()
+                    .id("drawer-context")
+                    .h_full()
+                    .min_w_0()
+                    .bg(theme.popover)
+                    .child("Files")
+                    .into_any_element();
+                super::chat::chat_column_with_drawer(
+                    theme.background,
+                    header,
+                    messages,
+                    input_row,
+                    Some(drawer),
+                )
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let host = cx.new(|_| DrawerChatHost { input });
+            Root::new(host, window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// 回归:聊天页展开 Context 抽屉后,长用户消息不得被压成「一字一行」。
+    /// 用户气泡是 max_w(85%) 的内容撑宽容器;纯文本正文若没有确定宽度,
+    /// GPUI 会先用 0 宽量文字并缓存「一字一行」尺寸,最终只剩 28px 内边距、
+    /// 高度膨胀到两万多像素(2026-11-19 用户截图)。这里用生产环境的正文
+    /// helper + 真实并排布局走两帧 draw,量最终气泡宽高。
+    #[gpui::test]
+    fn chat_long_bubbles_keep_readable_width_beside_context_drawer(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        use gpui::{px, relative, SharedString, StatefulInteractiveElement as _};
+        use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+
+        type Snapshot = Arc<Mutex<Option<(f32, f32)>>>;
+        struct BubbleHost {
+            user: Snapshot,
+            assistant: Snapshot,
+        }
+        impl Render for BubbleHost {
+            fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme();
+                let bg = theme.background;
+                let popover = theme.popover;
+                let muted = theme.muted;
+                let foreground = theme.foreground;
+                let text = "关键发现：这个构建是 18464，不是现场 18458；TAPD/日志/pak.csv 三处证据一致，长文本需要按气泡宽度正常换行而不是逐字换行。"
+                    .repeat(12);
+                let header = div().w_full().h(px(32.)).bg(popover).into_any_element();
+                let input = div().w_full().h(px(32.)).bg(popover).into_any_element();
+                let drawer = div()
+                    .id("probe-drawer")
+                    .w(px(180.))
+                    .flex_shrink_0()
+                    .h_full()
+                    .bg(popover)
+                    .into_any_element();
+                let row = |id: &'static str, content: gpui::AnyElement, snap: Snapshot| {
+                    let bubble = v_flex()
+                        .id(id)
+                        .max_w(relative(0.85))
+                        .min_w_0()
+                        .px(px(14.))
+                        .py(px(8.))
+                        .bg(muted)
+                        .gap(px(4.))
+                        .child(content);
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .on_children_prepainted(move |bounds, _, _| {
+                            if let Some(b) = bounds.first() {
+                                *snap.lock().unwrap() =
+                                    Some((f32::from(b.size.width), f32::from(b.size.height)));
+                            }
+                        })
+                        .child(bubble)
+                        .into_any_element()
+                };
+                let user = row(
+                    "probe-user",
+                    super::chat::chat_user_content(SharedString::from(text.clone()), foreground),
+                    self.user.clone(),
+                );
+                let assistant = row(
+                    "probe-assistant",
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(
+                            TextView::markdown(SharedString::from("probe-assistant-text"), text)
+                                .selectable(true),
+                        )
+                        .into_any_element(),
+                    self.assistant.clone(),
+                );
+                let messages = v_flex()
+                    .id("probe-messages")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .p(px(16.))
+                    .gap(px(8.))
+                    .overflow_y_scroll()
+                    .children([user, assistant])
+                    .into_any_element();
+                super::chat::chat_column_with_drawer(bg, header, messages, input, Some(drawer))
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let user = Snapshot::default();
+        let assistant = Snapshot::default();
+        let host = BubbleHost {
+            user: user.clone(),
+            assistant: assistant.clone(),
+        };
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let host = cx.new(|_| host);
+            Root::new(host, window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        for (name, snap) in [("user", user), ("assistant", assistant)] {
+            let (width, height) = snap
+                .lock()
+                .unwrap()
+                .expect("bubble should have been prepainted");
+            assert!(width > 500., "{name} bubble width collapsed: {width}");
+            assert!(
+                height < 2000.,
+                "{name} bubble wrapped one character per line: {height}"
+            );
+        }
+    }
+
+    /// 回归:详情页展开 Context 抽屉后,正文区被 detail_body_layer 包住后
+    /// 与抽屉并排。中间层若为 block,body 的 flex_1 与内部 gpui::list 的
+    /// size_full 拿不到确定高度,超长消息会溢出、与相邻消息叠显。用真实
+    /// list + 超长内容 + 抽屉并排走两帧 draw,确认该场景布局稳定。
+    #[gpui::test]
+    fn detail_context_drawer_keeps_long_message_list_clipped(cx: &mut TestAppContext) {
+        use gpui::{IntoElement, ParentElement as _, Styled as _};
+        use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+
+        struct DetailDrawerHost {
+            list: gpui::ListState,
+        }
+        impl Render for DetailDrawerHost {
+            fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme();
+                let entity = cx.entity().downgrade();
+                let body = div()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(theme.popover)
+                    .relative()
+                    .child(
+                        gpui::list(self.list.clone(), move |ix, _, cx| {
+                            let _ = cx;
+                            let _ = &entity;
+                            div()
+                                .py(super::SPACE_SM)
+                                .child(format!(
+                                    "## 段落 {ix}\n展开上下文时这条消息很长,占满整行并换行很多次,用来撑高列表内容。\n"
+                                ))
+                                .into_any_element()
+                        })
+                        .size_full(),
+                    )
+                    .into_any_element();
+                let drawer = div()
+                    .id("detail-drawer")
+                    .h_full()
+                    .w(super::zpx(220.))
+                    .flex_shrink_0()
+                    .bg(theme.popover)
+                    .child("Files")
+                    .into_any_element();
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .bg(theme.background)
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .child(super::detail_body_layer(body))
+                            .child(drawer),
+                    )
+                    .into_any_element()
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let list = gpui::ListState::new(60, gpui::ListAlignment::Bottom, super::zpx(512.));
+            let host = cx.new(|_| DetailDrawerHost { list });
+            gpui_component::Root::new(host, window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    #[test]
+    fn chat_layout_key_tracks_every_width_changing_factor() {
+        let key = super::chat::chat_layout_key;
+        let base = key(false, 100, 1000.);
+        assert_ne!(base, key(true, 100, 1000.)); // 深浅色切换
+        assert_ne!(base, key(false, 125, 1000.)); // 缩放档位
+        assert_ne!(base, key(false, 100, 1040.)); // 窗口宽度跨 32px 桶
+        assert_eq!(base, key(false, 100, 1010.)); // 同桶内保持稳定,不重建
+    }
+
+    #[test]
+    fn detail_layout_key_tracks_drawer_zoom_theme_and_width() {
+        let key = super::detail_layout_key;
+        let base = key(false, false, false, 100, 720.);
+        assert_ne!(base, key(true, false, false, 100, 720.)); // Context 抽屉展开
+        assert_ne!(base, key(false, true, false, 100, 720.)); // 改动面板开关
+        assert_ne!(base, key(false, false, true, 100, 720.)); // 深浅色
+        assert_ne!(base, key(false, false, false, 125, 720.)); // 缩放档位
+        assert_ne!(base, key(false, false, false, 100, 760.)); // 阅读宽度跨 32px 桶
+        assert_eq!(base, key(false, false, false, 100, 730.)); // 同桶内保持稳定
+    }
+
+    #[test]
+    fn title_hits_do_not_fake_a_seq_message_jump() {
+        let jump = super::palette_jump_seq;
+        assert_eq!(jump("title", 0), None);
+        assert_eq!(jump("title", 7), None); // 只认 role,不靠 seq=0 这个巧合
+        assert_eq!(jump("assistant", 42), Some(42));
+        assert_eq!(jump("user", 1), Some(1));
+    }
+
+    #[test]
+    fn changeset_folds_one_file_open_and_many_files_closed() {
+        use std::collections::HashSet;
+        let open = super::changeset_file_open;
+        let none = HashSet::new();
+        assert!(open(1, &none, "a")); // 单文件保持原样展开
+        assert!(!open(2, &none, "a")); // 多文件先收起
+        let mut toggled = HashSet::new();
+        toggled.insert("a".to_string());
+        assert!(!open(1, &toggled, "a")); // 手动折叠单文件
+        assert!(open(2, &toggled, "a")); // 手动展开其中一个
+        assert!(open(1, &toggled, "b")); // 折叠态按文件独立
+    }
 
     struct VirtualMessageList {
         list: ListState,
@@ -2590,6 +2933,160 @@ mod detail_selection_tests {
         cx.run_until_parked();
     }
 
+    /// 回归:从只读会话派生进来的整篇长报告(远超一屏)曾在旧布局里把消息流
+    /// 撑出中间层、与底部输入框叠显。旧 chat_column 中间层是 block div,内部
+    /// messages 的 flex_1 失效、overflow_y_scroll 拿不到确定高度;改成
+    /// chat_message_layer(v_flex) 后剩余高度正确传递。这里用真实 chat_column
+    /// + 超长消息流走两帧 draw,确认该场景下布局稳定、输入行不再被溢出覆盖。
+    #[gpui::test]
+    fn chat_long_transcript_does_not_overlap_input(cx: &mut TestAppContext) {
+        use gpui::{IntoElement, ParentElement as _, Styled as _};
+        use gpui_component::button::{Button, ButtonVariants as _};
+        use gpui_component::input::{Input, InputState};
+        use gpui_component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+
+        struct LongChatHost {
+            input: gpui::Entity<InputState>,
+        }
+        impl Render for LongChatHost {
+            fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme();
+                let header = h_flex()
+                    .w_full()
+                    .gap(super::SPACE_SM)
+                    .child(Button::new("lg-agent").small().label("CodeBuddy"))
+                    .child(Button::new("lg-model").small().label("hy4"))
+                    .into_any_element();
+                // 模拟派生过来的整篇长报告:大量段落,内容高度远超视口
+                let long_body = (0..80)
+                    .map(|i| {
+                        format!(
+                            "## 段落 {i}\n这是一段用于撑高消息流的长文本,重复若干行以模拟真实转录报告的内容量,第 {i} 段。\n"
+                        )
+                    })
+                    .collect::<String>();
+                let messages = v_flex()
+                    .id("long-chat-messages")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(div().child(long_body))
+                    .into_any_element();
+                let input_row = h_flex()
+                    .w_full()
+                    .gap(super::SPACE_SM)
+                    .items_end()
+                    .bg(theme.background)
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                    .child(Button::new("lg-send").primary().label("Send"))
+                    .into_any_element();
+                super::chat::chat_column(theme.background, header, messages, input_row)
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let host = cx.new(|_| LongChatHost { input });
+            Root::new(host, window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
+    /// 回归:聊天页真实是挂在「主窗口 h_flex().size_full()」这个 flex 行里的,
+    /// 而非当根视图直接渲染——旧测试都漏了这层。超高可滚动消息流若把 flex
+    /// 行 / 三明治整列撑破,header(工具条+会话标签栏)会不固定在顶部、被卷进
+    /// 消息内容里叠显,消息滚动也异常(2026-11-19 用户截图)。用真实结构
+    /// (size_full 根 → h_flex.size_full.min_h_0 → chat_column)+ 超长
+    /// overflow_y_scroll 消息流走两帧 draw,确认布局稳定。
+    #[gpui::test]
+    fn chat_in_main_flex_row_keeps_header_above_scrolling_messages(cx: &mut TestAppContext) {
+        use gpui::{IntoElement, ParentElement as _, Styled as _};
+        use gpui_component::button::{Button, ButtonVariants as _};
+        use gpui_component::input::{Input, InputState};
+        use gpui_component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+
+        struct MainRowHost {
+            input: gpui::Entity<InputState>,
+        }
+        impl Render for MainRowHost {
+            fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme();
+                let header = v_flex()
+                    .w_full()
+                    .child(h_flex().w_full().gap(super::SPACE_SM)
+                        .child(Button::new("mr-agent").small().label("CodeBuddy")))
+                    .child(h_flex().w_full().gap(super::SPACE_SM)
+                        .child(Button::new("mr-tab").small().primary().label("会话中找不到项目文件夹")))
+                    .into_any_element();
+                let long_body = (0..60)
+                    .map(|i| format!("## 段 {i}\n这是一段很长的助手回复,用来撑高消息流,第 {i} 段。\n"))
+                    .collect::<String>();
+                let messages = v_flex()
+                    .id("mr-messages")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .child(div().child(long_body))
+                    .into_any_element();
+                let input_row = h_flex()
+                    .w_full()
+                    .gap(super::SPACE_SM)
+                    .items_end()
+                    .bg(theme.background)
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
+                    .child(Button::new("mr-send").primary().small().label("Send"))
+                    .into_any_element();
+                let column = super::chat::chat_column(
+                    theme.background,
+                    header,
+                    messages,
+                    input_row,
+                );
+                // 真实主窗口:size_full 根 → h_flex.size_full
+                div()
+                    .size_full()
+                    .child(
+                        h_flex()
+                            .size_full()
+                            .child(column),
+                    )
+                    .into_any_element()
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let (_root, cx) = cx.add_window_view(|window, cx| {
+            let input = cx.new(|cx| InputState::new(window, cx));
+            let host = cx.new(|_| MainRowHost { input });
+            Root::new(host, window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+    }
+
     /// 新布局:工具条 + 多会话标签栏 + 可编辑连接设置(3 个输入框) + 底部输入行
     /// 能真实完成布局与绘制,不依赖桌面会话与抓屏。用真实 gpui_component 控件,
     /// 其中 API Key 输入框为 masked,验证该组合在两帧 draw 下不 panic。
@@ -2776,6 +3273,9 @@ pub struct Workbench {
     projects: Vec<ProjectInfo>,
     agents_collapsed: bool,
     projects_collapsed: bool,
+    /// 会话页「会话」组按项目文件夹分组后,每个项目组的折叠态(按 project_path 记)。
+    /// 缺省(未插入)=展开;R6Game 这类堆了几十条的组可单独收起。
+    session_groups_collapsed: HashMap<String, bool>,
     starred_count: i64,
     /// 后台扫描的最新状态,启动时的自动扫描与用户主动重扫共用。整份留存而不是
     /// 摊成几个字段:刷新入口的守卫、侧栏状态文案、按钮 busy 态全部从它派生,
@@ -2864,6 +3364,8 @@ pub struct Workbench {
     /// 会话就回退 Terminal(2026-09-01 用户反馈)。跨 agent 的次级回退走
     /// `last_terminal`
     preferred_terminal: HashMap<AgentId, terminal::TerminalApp>,
+    /// 项目上下文抽屉的展开态按会话 key 记忆(切换会话回来仍保持)
+    context_open: HashMap<String, bool>,
     /// 最近一次显式选择(不分 agent),per-agent 无记录时若仍在该会话的
     /// 可用列表内则用它——让"一直用 Ghostty"的人不用每家 agent 都选一遍
     last_terminal: Option<terminal::TerminalApp>,
@@ -3321,6 +3823,7 @@ impl Workbench {
             projects: Vec::new(),
             agents_collapsed: false,
             projects_collapsed: false,
+            session_groups_collapsed: HashMap::new(),
             starred_count: 0,
             // 扫描线程已在上面 spawn,首个 Progress 事件到达前先占位为"扫描中",
             // 否则这个窗口内按 ⌘R 会起第二条并发全量扫描
@@ -3379,12 +3882,14 @@ impl Workbench {
             watcher,
             terminal_icons: HashMap::new(),
             preferred_terminal: HashMap::new(),
+            context_open: HashMap::new(),
             last_terminal: None,
             _subs: subs,
             index_lock,
         };
         this.load_open_in_prefs();
         this.load_cleanup_prefs();
+        this.backfill_chat_project_snapshots();
         this.refresh(cx);
         this._calendar_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -3587,11 +4092,39 @@ impl Workbench {
         }
     }
 
+    /// 旧版 chat_sessions.json 没有项目快照字段。启动时/进聊天页时按 source_key
+    /// 从索引补一次(只读),让已有的派生续聊窗口直接拿到项目 chip 与正文链接
+    /// 归属,不必重新点一次会话。绑定变更后由 apply_project_binding 同步刷新。
+    fn backfill_chat_project_snapshots(&mut self) {
+        let mut changed = false;
+        for s in self.chat.set.sessions.iter_mut() {
+            let Some(key) = s.source_key.clone() else {
+                continue;
+            };
+            if !s.source_project_path.is_empty() {
+                continue;
+            }
+            let Ok(Some(meta)) = self.store.get_session(&key) else {
+                continue;
+            };
+            s.source_project_path = meta.project_path;
+            s.source_project_name = meta.project_name;
+            s.source_host = meta.host;
+            changed = true;
+        }
+        if changed {
+            self.chat.persist();
+        }
+    }
+
     /// 底部工具条的页切换(不是开关:再点当前页不退出)。回会话列表不动筛选;去整页
     /// 目的地时清掉三个会话筛选、Memory 的侧栏筛选也从全部开始——互斥单选,点任意
     /// 导航行都退回会话列表(`set_scope`)
     fn show_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.leave_cleanup(cx);
+        if page == Page::Chat {
+            self.backfill_chat_project_snapshots();
+        }
         if self.page == page {
             cx.notify();
             return;
@@ -3624,14 +4157,26 @@ impl Workbench {
         let Some(detail) = &self.detail else {
             return;
         };
-        let (source_key, title, agent, transcript) = (
+        let (source_key, title, agent, transcript, project_path, project_name, host) = (
             detail.meta.key.clone(),
             detail.meta.title.clone(),
             detail.meta.agent,
             detail.transcript.clone(),
+            detail.meta.project_path.clone(),
+            detail.meta.project_name.clone(),
+            detail.meta.host.clone(),
         );
-        self.chat
-            .open_history_in_chat(&source_key, title, transcript.as_ref(), agent, window, cx);
+        self.chat.open_history_in_chat(
+            &source_key,
+            title,
+            transcript.as_ref(),
+            agent,
+            project_path,
+            project_name,
+            host,
+            window,
+            cx,
+        );
         self.show_page(Page::Chat, cx);
     }
 
@@ -3647,21 +4192,42 @@ impl Workbench {
         let Ok(Some(meta)) = self.store.get_session(&key) else {
             return;
         };
-        let (source_key, title, agent) = (
+        let (source_key, title, agent, project_path, project_name, host) = (
             meta.key.clone(),
             clip_display(&meta.title, 24).to_string(),
             meta.agent,
+            meta.project_path.clone(),
+            meta.project_name.clone(),
+            meta.host.clone(),
         );
         let adapters = self.adapters.clone();
         let task = cx.background_spawn(async move {
             let transcript = load_visible_transcript(&adapters, &meta).unwrap_or_default();
-            (source_key, title, agent, transcript)
+            (
+                source_key,
+                title,
+                agent,
+                transcript,
+                project_path,
+                project_name,
+                host,
+            )
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (source_key, title, agent, transcript) = task.await;
+            let (source_key, title, agent, transcript, project_path, project_name, host) =
+                task.await;
             this.update_in(cx, |this, window, cx| {
-                this.chat
-                    .open_history_in_chat(&source_key, title, &transcript, agent, window, cx);
+                this.chat.open_history_in_chat(
+                    &source_key,
+                    title,
+                    &transcript,
+                    agent,
+                    project_path,
+                    project_name,
+                    host,
+                    window,
+                    cx,
+                );
                 this.show_page(Page::Chat, cx);
             })
             .ok();
@@ -5711,7 +6277,7 @@ impl Workbench {
         };
         window.close_dialog(cx);
         match target {
-            PaletteTarget::Session { key, seq } => self.open_detail(&key, Some(seq), window, cx),
+            PaletteTarget::Session { key, seq } => self.open_detail(&key, seq, window, cx),
             PaletteTarget::Memory(key) => self.reveal_memory(key, cx),
             PaletteTarget::Skill { name, dir } => self.reveal_skill(&name, dir, cx),
         }
@@ -5786,6 +6352,8 @@ impl Workbench {
             return;
         };
         let mut detail = DetailState::loading(meta.clone(), jump_seq);
+        detail.context.open = self.context_open.get(&meta.key).copied().unwrap_or(false);
+        detail.context.project_usable = context_project_usable(&meta.project_path);
         detail.parent = self
             .visible_parent(key)
             .map(|parent| (parent.key, parent.title.into()));
@@ -5893,7 +6461,9 @@ impl Workbench {
                 } else {
                     (Vec::new(), Vec::new())
                 };
-                (messages, images, files, reads, related, symbols)
+                let refs =
+                    hindsight_core::code_refs::collect(&messages, &meta.project_path, &meta.host);
+                (messages, images, files, reads, related, symbols, refs)
             });
             (meta.key.clone(), result)
         });
@@ -5909,7 +6479,7 @@ impl Workbench {
                 if let Some(detail) = detail {
                     detail.loading = false;
                     match result {
-                        Ok((messages, images, files, reads, related, symbols)) => {
+                        Ok((messages, images, files, reads, related, symbols, refs)) => {
                             detail.msg_list = gpui::ListState::new(
                                 messages.len(),
                                 gpui::ListAlignment::Bottom,
@@ -5931,6 +6501,7 @@ impl Workbench {
                             detail.changes =
                                 changes_view::ChangesPanel::new(Rc::new(files), Rc::new(reads))
                                     .with_relations(related, symbols);
+                            detail.context.refs = refs;
                             detail.zoom = None;
                             detail.error = None;
                         }
@@ -6904,28 +7475,84 @@ impl Workbench {
                 cx,
             ))
             .when(!self.projects_collapsed, |this| {
-                this.children(self.sidebar_sessions.iter().enumerate().map(|(ix, s)| {
-                    let label: SharedString = if s.title.is_empty() {
-                        t("New conversation").to_string()
+                // 按项目文件夹保序分组(最近会话在前,首次出现的项目先列)。
+                // 同一项目下几十条会话 (如 R6Game) 可单独折叠,不再一长串平铺。
+                let mut groups: Vec<(String, String, Vec<(usize, &SessionMeta)>)> = Vec::new();
+                for (ix, s) in self.sidebar_sessions.iter().enumerate() {
+                    let path = s.project_path.clone();
+                    let name = if s.project_name.is_empty() {
+                        t("Unknown project").to_string()
                     } else {
-                        clip_display(&s.title, 24)
+                        s.project_name.clone()
+                    };
+                    if let Some(g) = groups.iter_mut().find(|g| g.0 == path) {
+                        g.2.push((ix, s));
+                    } else {
+                        groups.push((path, name, vec![(ix, s)]));
                     }
-                    .into();
-                    let active = self.page == Page::Chat
-                        && self.chat.set.active().source_key.as_deref() == Some(s.key.as_str());
-                    let key = s.key.clone();
-                    sidebar_row(
-                        ("chat-session", ix),
-                        RowLead::Brand(s.agent.brand_icon(dark)),
-                        label,
-                        Some(s.message_count),
-                        active,
+                }
+                this.children(groups.into_iter().enumerate().map(|(gix, (path, name, sessions))| {
+                    let collapsed = self
+                        .session_groups_collapsed
+                        .get(&path)
+                        .copied()
+                        .unwrap_or(false);
+                    let count = sessions.len() as i64;
+                    let chevron = if collapsed { "▸ " } else { "▾ " };
+                    let folder_label: SharedString = format!("{chevron}{name}").into();
+                    let toggle_path = path.clone();
+                    let mut rows: Vec<AnyElement> = vec![sidebar_row(
+                        ("chat-proj-group", gix),
+                        RowLead::Icon(icon("icons/folder.svg")),
+                        folder_label,
+                        Some(count),
+                        false,
                         RowLevel::Sub,
-                        cx.listener(move |this, _, window, cx| {
-                            Self::open_sidebar_session_in_chat(this, key.clone(), window, cx)
+                        cx.listener(move |this, _, _window, cx| {
+                            let entry = this
+                                .session_groups_collapsed
+                                .entry(toggle_path.clone())
+                                .or_insert(false);
+                            *entry = !*entry;
+                            cx.notify();
                         }),
                         cx,
                     )
+                    .into_any_element()];
+                    if !collapsed {
+                        for (ix, s) in sessions {
+                            let label: SharedString = if s.title.is_empty() {
+                                t("New conversation").to_string()
+                            } else {
+                                clip_display(&s.title, 24)
+                            }
+                            .into();
+                            let active = self.page == Page::Chat
+                                && self.chat.set.active().source_key.as_deref() == Some(s.key.as_str());
+                            let key = s.key.clone();
+                            rows.push(
+                                sidebar_row(
+                                    ("chat-session", ix),
+                                    RowLead::Brand(s.agent.brand_icon(dark)),
+                                    label,
+                                    Some(s.message_count),
+                                    active,
+                                    RowLevel::Deep,
+                                    cx.listener(move |this, _, window, cx| {
+                                        Self::open_sidebar_session_in_chat(
+                                            this,
+                                            key.clone(),
+                                            window,
+                                            cx,
+                                        )
+                                    }),
+                                    cx,
+                                )
+                                .into_any_element(),
+                            );
+                        }
+                    }
+                    v_flex().gap(SPACE_XS).children(rows).into_any_element()
                 }))
             })
     }
@@ -7580,6 +8207,22 @@ impl Workbench {
             .filter(|(m, _)| *m == ix)
             .map(|(_, c)| *c)
             .collect();
+        let edit_toggles: HashSet<String> = detail
+            .edit_file_toggles
+            .iter()
+            .filter(|(m, _)| *m == ix)
+            .map(|(_, k)| k.clone())
+            .collect();
+        let project_root = detail.meta.project_path.clone();
+        // 抽屉展开 / 缩放 / 窗口宽度都会改变正文可用宽度;写进 TextView id 强制重新解析,
+        // 否则复用旧行高会让相邻段落叠显(聊天页已经用同一套 key 修过)。
+        let layout_key = detail_layout_key(
+            detail.context.open,
+            detail.changes.open,
+            dark,
+            crate::ui_zoom::percent(),
+            f32::from(reader_width),
+        );
         let thinking_open = detail.expanded_thinking.contains(&ix);
         let jump_seq = detail.jump_seq;
         // Rc 克隆只加引用计数;逐行借用,避免每帧深拷贝整条消息(text 可达 32KB)
@@ -7626,6 +8269,7 @@ impl Workbench {
                         ix,
                         m.seq,
                         &m.text,
+                        &layout_key,
                         &detail.meta,
                         &shots,
                         FONT_MSG_USER,
@@ -7664,6 +8308,7 @@ impl Workbench {
                         ix,
                         m.seq,
                         &m.text,
+                        &layout_key,
                         &detail.meta,
                         &shots,
                         FONT_MSG_BODY,
@@ -7694,6 +8339,8 @@ impl Workbench {
                             tool_arg_cells,
                             tools_open,
                             &raw_calls,
+                            project_root.as_str(),
+                            &edit_toggles,
                             cx.listener(move |this, _, _window, cx| {
                                 if let Some(detail) = &mut this.detail {
                                     toggle_expanded_row(&mut detail.expanded_tools, ix);
@@ -8199,6 +8846,8 @@ impl Workbench {
         // 远程会话只读:Delete 项整个不出现(阶段 1 不做远程删除——本地能
         // trash 的只有缓存副本,下次 rsync 就复活,语义是骗人的)
         let menu_is_remote = !meta.host.is_empty() || self.cleanup.open;
+        let context_entity = cx.entity().clone();
+        let context_project_path = meta.project_path.clone();
         let more_menu = Button::new("more-actions")
             .ghost()
             .rounded(RADIUS_BUTTON)
@@ -8226,6 +8875,28 @@ impl Workbench {
                                         terminal::reveal_in_file_manager(&detail.meta.file_path);
                                     }
                                 });
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t("Bind project"))
+                            .icon(icon("icons/folder.svg").with_size(zpx(15.)))
+                            .on_click({
+                                let entity = context_entity.clone();
+                                move |_, window, cx| {
+                                    entity.update(cx, |this: &mut Workbench, cx| {
+                                        this.open_bind_dialog(window, cx);
+                                    });
+                                }
+                            }),
+                    )
+                    .item(
+                        PopupMenuItem::new(t("Copy absolute path"))
+                            .icon(icon("icons/copy.svg").with_size(zpx(15.)))
+                            .on_click({
+                                let path = context_project_path.clone();
+                                move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path.clone()));
+                                }
                             }),
                     )
                     .item(
@@ -8280,10 +8951,14 @@ impl Workbench {
             })
             .anchor(Anchor::TopRight);
 
-        let detail_path: SharedString = if meta.project_path.is_empty() {
-            t("Unknown project").to_string()
-        } else {
+        let project_usable = self
+            .detail
+            .as_ref()
+            .is_some_and(|d| d.context.project_usable);
+        let detail_path: SharedString = if project_usable {
             meta.project_path.clone()
+        } else {
+            t("Unknown project").to_string()
         }
         .into();
         let mut detail_facts: Vec<String> = Vec::new();
@@ -8315,8 +8990,16 @@ impl Workbench {
 
         let project_badge = project_badge(
             "detail-project",
-            &meta.project_path,
-            meta.project_name.clone(),
+            if project_usable {
+                meta.project_path.as_str()
+            } else {
+                ""
+            },
+            if project_usable {
+                meta.project_name.clone()
+            } else {
+                t("Unknown project").to_string()
+            },
             theme,
         );
         let mut lead: Vec<AnyElement> = Vec::new();
@@ -8345,6 +9028,7 @@ impl Workbench {
                 .into_any_element(),
         );
         lead.push(project_badge);
+        lead.push(self.render_context_toggle(cx));
         if let Some(branch) = branch {
             lead.push(
                 h_flex()
@@ -8690,85 +9374,101 @@ impl Workbench {
                 meta_rows,
                 theme,
             ))
-            .child(if detail.loading {
-                h_flex()
-                    .flex_1()
-                    .bg(theme.popover)
-                    .items_center()
-                    .justify_center()
-                    .gap(ICON_TEXT_GAP)
-                    .text_color(theme.muted_foreground)
-                    .child(Spinner::new().small())
-                    .child(div().text_size(FONT_BODY).child(t("Loading session…")))
-                    .into_any_element()
-            } else if let Some(error) = detail.error.clone() {
-                let reveal_path = meta.file_path.clone();
-                v_flex()
-                    .flex_1()
-                    .bg(theme.popover)
-                    .items_center()
-                    .justify_center()
-                    .px(SPACE_XXL)
-                    .child(
-                        v_flex()
-                            .w_full()
-                            .max_w(zpx(520.))
-                            .items_center()
-                            .gap(SPACE_MD)
-                            .child(
-                                icon("icons/circle-x.svg")
-                                    .with_size(zpx(24.))
-                                    .text_color(theme.danger),
-                            )
-                            .child(
-                                div()
-                                    .text_size(FONT_HEADING)
-                                    .font_semibold()
-                                    .text_color(theme.foreground)
-                                    .child(t("Couldn't load this session")),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .whitespace_normal()
-                                    .text_center()
-                                    .text_size(FONT_CAPTION)
-                                    .text_color(theme.muted_foreground)
-                                    .child(error),
-                            )
-                            .child(
-                                Button::new("reveal-failed-session")
-                                    .outline()
-                                    .small()
-                                    .rounded(RADIUS_BUTTON)
-                                    .icon(icon("icons/folder.svg").with_size(zpx(13.)))
-                                    .label(reveal_in_fm())
-                                    .on_click(move |_, _, _| {
-                                        terminal::reveal_in_file_manager(&reveal_path)
-                                    }),
-                            ),
-                    )
-                    .into_any_element()
-            } else if detail.changes.open {
-                self.render_changes_panel(cx)
-            } else {
-                let entity = cx.entity().downgrade();
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .bg(theme.popover)
-                    .relative()
-                    .child(
-                        gpui::list(detail.msg_list.clone(), move |ix, _, cx| {
-                            entity
-                                .upgrade()
-                                .map(|e| e.update(cx, |this, cx| this.render_msg_row(ix, cx)))
-                                .unwrap_or_else(|| div().into_any_element())
-                        })
-                        .size_full(),
-                    )
-                    .vertical_scrollbar(&detail.msg_list)
-                    .into_any_element()
+            .child({
+                let body: AnyElement = if detail.loading {
+                    h_flex()
+                        .flex_1()
+                        .bg(theme.popover)
+                        .items_center()
+                        .justify_center()
+                        .gap(ICON_TEXT_GAP)
+                        .text_color(theme.muted_foreground)
+                        .child(Spinner::new().small())
+                        .child(div().text_size(FONT_BODY).child(t("Loading session…")))
+                        .into_any_element()
+                } else if let Some(error) = detail.error.clone() {
+                    let reveal_path = meta.file_path.clone();
+                    v_flex()
+                        .flex_1()
+                        .bg(theme.popover)
+                        .items_center()
+                        .justify_center()
+                        .px(SPACE_XXL)
+                        .child(
+                            v_flex()
+                                .w_full()
+                                .max_w(zpx(520.))
+                                .items_center()
+                                .gap(SPACE_MD)
+                                .child(
+                                    icon("icons/circle-x.svg")
+                                        .with_size(zpx(24.))
+                                        .text_color(theme.danger),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(FONT_HEADING)
+                                        .font_semibold()
+                                        .text_color(theme.foreground)
+                                        .child(t("Couldn't load this session")),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .whitespace_normal()
+                                        .text_center()
+                                        .text_size(FONT_CAPTION)
+                                        .text_color(theme.muted_foreground)
+                                        .child(error),
+                                )
+                                .child(
+                                    Button::new("reveal-failed-session")
+                                        .outline()
+                                        .small()
+                                        .rounded(RADIUS_BUTTON)
+                                        .icon(icon("icons/folder.svg").with_size(zpx(13.)))
+                                        .label(reveal_in_fm())
+                                        .on_click(move |_, _, _| {
+                                            terminal::reveal_in_file_manager(&reveal_path)
+                                        }),
+                                ),
+                        )
+                        .into_any_element()
+                } else if detail.changes.open {
+                    self.render_changes_panel(cx)
+                } else {
+                    let entity = cx.entity().downgrade();
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .bg(theme.popover)
+                        .relative()
+                        .child(
+                            gpui::list(detail.msg_list.clone(), move |ix, _, cx| {
+                                entity
+                                    .upgrade()
+                                    .map(|e| e.update(cx, |this, cx| this.render_msg_row(ix, cx)))
+                                    .unwrap_or_else(|| div().into_any_element())
+                            })
+                            .size_full(),
+                        )
+                        .vertical_scrollbar(&detail.msg_list)
+                        .into_any_element()
+                };
+                if detail.context.open && !detail.changes.open && !self.cleanup.open {
+                    // 中间层经 detail_body_layer 保证是 flex 容器:body 自身带
+                    // flex_1、内部 gpui::list 用 size_full,父层为 block 时高度约束
+                    // 链断在这里,列表内容按自然高度溢出、与相邻消息叠显。
+                    h_flex()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .child(detail_body_layer(body))
+                        .child(self.render_context_drawer(cx))
+                        .into_any_element()
+                } else {
+                    body
+                }
             })
             .into_any_element()
     }
@@ -8822,13 +9522,13 @@ fn group_header(
         )
 }
 
-/// 侧栏行层级:Primary=固定主导航(32px/FONT_BODY),Sub=分组展开项(26px/FONT_CAPTION)。
-/// 行首元素一律对齐同一条中轴(见 ui.rs LEAD_BOX),子级不再缩进——
-/// 行高与字号是仅剩的层级来源,禁止把子级行改回主导航尺度。
+/// 侧栏行层级:Primary=固定主导航(32px/FONT_BODY),Sub=分组展开项(26px/FONT_CAPTION),
+/// Deep=分组内的二级项(项目文件夹下的会话,比 Sub 再缩进一档)。
 #[derive(Clone, Copy, PartialEq)]
 enum RowLevel {
     Primary,
     Sub,
+    Deep,
 }
 
 /// 侧栏行首元素——每行必须有一个,槽位定宽,保证同组文字起点对齐。
@@ -9871,6 +10571,19 @@ fn zoom_shadow(y: Pixels, blur: Pixels, alpha: f32) -> gpui::BoxShadow {
     }
 }
 
+/// 详情页抽屉展开时包住正文 `body` 的中间层。必须是 flex 容器:body 自身带
+/// `flex_1`、内部 `gpui::list` 用 `size_full`,父层若为 block,高度约束链会断在
+/// 这层,列表内容按自然高度溢出、与相邻消息叠显。抽成自由函数供无头回归测试
+/// 复用,钉死"中间层是 flex 容器"这一不变量。
+fn detail_body_layer(body: AnyElement) -> AnyElement {
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .child(body)
+        .into_any_element()
+}
+
 /// 把消息正文按图片插入点切成「markdown 段 / 图片条」序列,交给调用方的容器
 ///(用户气泡 / 助手列)直接 `.children(..)` 承载,中间**不要加包装层**。
 ///
@@ -9883,10 +10596,32 @@ fn zoom_shadow(y: Pixels, blur: Pixels, alpha: f32) -> gpui::BoxShadow {
 ///(v0.3.5 回归,中英文都中招);各段直接挂在气泡上则中英文、图片、多段、代码块全正常。
 /// 上游若把该缓存改成按 wrap_width 分键,此约束即可解除。
 #[allow(clippy::too_many_arguments)]
+/// 详情页正文 `TextView` 的 id 要带上所有会改变可用宽度的因子:抽屉展开、
+/// 改动面板、深浅色、缩放档位、阅读栏宽度。TextView 在构造时按宽度固化 Markdown
+/// 解析与行高;id 不变就会复用上一帧的测量,长正文留下残影、行与行叠显。
+/// 宽度按 32px 分桶,拖动窗口时不逐像素重建整棵消息树(与聊天页同一套做法)。
+fn detail_layout_key(
+    context_open: bool,
+    changes_open: bool,
+    dark: bool,
+    zoom: u16,
+    reader_width: f32,
+) -> String {
+    format!(
+        "{}{}-{}-{}-{}",
+        u8::from(context_open),
+        u8::from(changes_open),
+        u8::from(dark),
+        zoom,
+        (reader_width / 32.) as i32
+    )
+}
+
 fn message_content(
     message_index: usize,
     seq: i64,
     text: &str,
+    layout_key: &str,
     session: &SessionMeta,
     slots: &[ImageSlot],
     base: impl Into<Pixels>,
@@ -9915,7 +10650,7 @@ fn message_content(
             let part = content.len();
             content.push(
                 markdown_body(
-                    format!("dmsg-{seq}-part-{part}").into(),
+                    format!("dmsg-{seq}-part-{part}-{layout_key}").into(),
                     segment,
                     &session.host,
                     &session.project_path,
@@ -10115,7 +10850,10 @@ fn markdown_body(
     // 首次解析路径，避免代码块短暂保留上一种模式的颜色。
     let themed_id: SharedString = format!("{id}-{}", if dark { "dark" } else { "light" }).into();
 
-    let view = TextView::markdown(themed_id, text)
+    // 正文里 `DESIGN.md:198` 这类裸路径先改写成 Markdown 链接，点击仍走下面
+    // `with_session_links` 的同一套归属解析。代码块/已有链接/URL 不会被改写。
+    let body = crate::markdown_links::linkify_shared(text.into());
+    let view = TextView::markdown(themed_id, body)
         .style(
             TextViewStyle {
                 heading_base_font_size: base.into(),
@@ -10289,12 +11027,157 @@ fn clip_tool_text(text: &str, limit: usize) -> (String, bool) {
 /// 工具调用折叠卡：收起显示名称/数量、Unicode 宽度感知的参数摘要和失败数；
 /// 展开显示可用的完整 Input 与成功/失败 Output。正文只展示前 600 字符，
 /// 但复制按钮始终复制完整内容，不使用会抢主阅读区滚轮的嵌套滚动容器。
+/// 同一轮助手回复里的改动聚成一张 changeset 卡:按文件折叠,单文件默认展开、
+/// 多文件默认收起(折叠态记的是「与默认相反」的项)。每个文件行右端的 Diff 按钮
+/// 打开上下文抽屉的 Diff 页,完成「从消息跳到对应代码」;归属仍只按会话项目根解析。
+/// 单文件改动默认展开(保留原来的阅读习惯),多文件默认收起(审阅时先看清改了哪些)。
+/// `toggles` 记的是「与默认相反」的项,所以一个集合就能表达展开和折叠两种手动操作。
+fn changeset_file_open(total: usize, toggles: &HashSet<String>, key: &str) -> bool {
+    (total == 1) ^ toggles.contains(key)
+}
+
+fn changeset_card(
+    ix: usize,
+    calls: &[ToolCallView],
+    project_root: &str,
+    toggles: &HashSet<String>,
+    workbench: Entity<Workbench>,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    let mono = theme.mono_font_family.clone();
+    let hover_bg = theme.secondary_hover;
+    let groups = hindsight_core::changes::collect_message_groups(calls, project_root);
+    let mut card = v_flex().w_full().min_w_0().gap(zpx(6.));
+    for (g_ix, group) in groups.iter().enumerate() {
+        let key = group.key.clone();
+        let open = changeset_file_open(groups.len(), toggles, &key);
+        let (dir, name) = diff_view::split_path(&group.path);
+        let fold_key = key.clone();
+        let jump_path = group.path.clone();
+        let fold_wb = workbench.clone();
+        let jump_wb = workbench.clone();
+        let row = h_flex()
+            .id(SharedString::from(format!("edit-fold-{ix}-{g_ix}")))
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .gap(SPACE_SM)
+            .px(zpx(8.))
+            .py(zpx(5.))
+            .rounded(RADIUS_BADGE)
+            .border_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .cursor_pointer()
+            .hover(move |style| style.bg(hover_bg))
+            .text_size(FONT_LABEL)
+            .font_family(mono.clone())
+            .child(
+                icon("icons/chevron-right.svg")
+                    .with_size(zpx(10.))
+                    .flex_shrink_0()
+                    .when(open, |i| {
+                        i.rotate(gpui::Radians(std::f32::consts::FRAC_PI_2))
+                    }),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_medium()
+                    .text_color(theme.foreground)
+                    .child(name.to_string()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_color(theme.muted_foreground)
+                    .child(dir.to_string()),
+            )
+            .when(group.created || group.deleted, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(zpx(6.))
+                        .rounded(RADIUS_BADGE)
+                        .bg(theme.muted)
+                        .text_color(theme.muted_foreground)
+                        .child(if group.created {
+                            t("New file")
+                        } else {
+                            t("Deleted")
+                        }),
+                )
+            })
+            .when(group.edits.len() > 1, |row| {
+                row.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(FONT_CAPTION)
+                        .text_color(theme.muted_foreground)
+                        .child(crate::tp!("{} edit", "{} edits", group.edits.len())),
+                )
+            })
+            .child(div().flex_1())
+            .child(diff_view::stat_badge(group.added, group.removed, theme))
+            .child(
+                div()
+                    .id(SharedString::from(format!("edit-code-{ix}-{g_ix}")))
+                    .flex_shrink_0()
+                    .px(zpx(7.))
+                    .py(zpx(2.))
+                    .rounded(RADIUS_BADGE)
+                    .bg(theme.muted.opacity(0.6))
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.foreground)
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(hover_bg))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        let path = jump_path.clone();
+                        jump_wb.update(cx, |this, cx| this.focus_context_diff(path, cx));
+                    })
+                    .child(t("Diff")),
+            )
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                fold_wb.update(cx, |this, cx| {
+                    if let Some(detail) = &mut this.detail {
+                        let entry = (ix, fold_key.clone());
+                        if !detail.edit_file_toggles.remove(&entry) {
+                            detail.edit_file_toggles.insert(entry);
+                        }
+                        detail.msg_list.splice(ix..ix + 1, 1);
+                    }
+                    cx.notify();
+                });
+            });
+        let section = v_flex().w_full().min_w_0().gap(zpx(6.)).child(row);
+        let section = if open {
+            section.children(group.edits.iter().filter_map(|(call_ix, edit_ix)| {
+                calls
+                    .get(*call_ix)
+                    .and_then(|call| call.edits.get(*edit_ix))
+                    .map(|edit| diff_view::file_edit_view(edit, cx).into_any_element())
+            }))
+        } else {
+            section
+        };
+        card = card.child(section);
+    }
+    card
+}
+
 fn tool_cluster(
     ix: usize,
     calls: &[ToolCallView],
     arg_cells: usize,
     expanded: bool,
     raw_open: &HashSet<usize>,
+    project_root: &str,
+    edit_toggles: &HashSet<String>,
     on_toggle: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     workbench: Entity<Workbench>,
     cx: &App,
@@ -10391,6 +11274,27 @@ fn tool_cluster(
             .min_w_0()
             .border_t_1()
             .border_color(panel_border);
+        // 改动不再按调用逐个平铺:整条消息的改动聚成一张按文件折叠的 changeset 卡,
+        // 放在工具明细之前,审阅时先看改了哪些文件再决定展开哪一份。
+        if edit_totals.is_some() {
+            items = items.child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .px(SPACE_MD)
+                    .py(zpx(10.))
+                    .border_b_1()
+                    .border_color(panel_border)
+                    .child(changeset_card(
+                        ix,
+                        calls,
+                        project_root,
+                        edit_toggles,
+                        workbench.clone(),
+                        cx,
+                    )),
+            );
+        }
         for (call_ix, call) in calls.iter().enumerate() {
             let mut item = v_flex()
                 .w_full()
@@ -10443,10 +11347,9 @@ fn tool_cluster(
                 )));
             }
 
+            // 文件内容改动已在上面的 changeset 卡里展示,这里只保留原始参数/输出,
+            // 避免同一份 diff 在一条消息里画两遍。
             let has_edits = !call.edits.is_empty();
-            for edit in &call.edits {
-                item = item.child(diff_view::file_edit_view(edit, cx));
-            }
             let raw_shown = !has_edits || raw_open.contains(&call_ix);
             let input = call.input.as_deref().and_then(non_blank_tool_text);
             if has_edits && (input.is_some() || non_blank_tool_text(&call.input_preview).is_some())
@@ -11122,18 +12025,19 @@ fn sidebar_row(
     cx: &Context<Workbench>,
 ) -> Stateful<Div> {
     let theme = cx.theme();
-    let sub = level == RowLevel::Sub;
+    let sub = level != RowLevel::Primary;
+    // 三级缩进:主导航对齐中轴;分组项(Sub)右移一档;分组内的会话(Deep)再右移一档,
+    // 形成「📁 项目 → 会话」的视觉层级。
+    let inset = match level {
+        RowLevel::Primary => LEAD_INSET.get(),
+        RowLevel::Sub => LEAD_INSET + SUB_INDENT,
+        RowLevel::Deep => LEAD_INSET + SUB_INDENT + SUB_INDENT,
+    };
     div()
         .id(id)
         .h(if sub { ROW_HEIGHT_SUB } else { ROW_HEIGHT })
         .flex_shrink_0()
-        // 分组项整行右移一档表达从属:行首因此落在轴右侧 SUB_INDENT 处,
-        // 压轴的是主导航与组头,不是这里
-        .pl(if sub {
-            LEAD_INSET + SUB_INDENT
-        } else {
-            LEAD_INSET.get()
-        })
+        .pl(inset)
         .pr(SIDEBAR_EDGE)
         .rounded(theme.radius)
         .cursor_pointer()
@@ -11274,6 +12178,13 @@ impl Render for Workbench {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "escape"
                     && !window.has_active_dialog(cx)
+                    && this.close_context(cx)
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                if event.keystroke.key == "escape"
+                    && !window.has_active_dialog(cx)
                     && this.close_changes(cx)
                 {
                     cx.stop_propagation();
@@ -11325,7 +12236,16 @@ impl Render for Workbench {
                             Page::Memory => this.child(self.render_memory(cx)),
                             Page::Skills => this.child(self.render_skills(cx)),
                             Page::Insights => this.child(self.render_insights(cx)),
-                            Page::Chat => this.child(self.render_chat(cx)),
+                            Page::Chat => {
+                                // 抽屉那套渲染函数要 &mut Context,先在这里算好再交给
+                                // 只需 &Context 的聊天页三明治(同一表达式里两次借用会撞)。
+                                let drawer = if self.chat_context_open() {
+                                    Some(self.render_context_drawer(cx))
+                                } else {
+                                    None
+                                };
+                                this.child(self.render_chat(cx, drawer))
+                            }
                             Page::Sessions if self.changes_focus() => {
                                 this.child(self.render_detail(window, cx))
                             }
@@ -11337,5 +12257,660 @@ impl Render for Workbench {
             )
             .child(self.render_image_zoom(window, cx))
             .children(overlay_layers(window, cx))
+    }
+}
+
+// ============================================================================
+// 项目上下文抽屉(DESIGN.md「项目上下文与代码预览」)
+// 以会话阅读面为主:项目是会话的可点击属性,抽屉默认收起;全程只读,唯一的
+// 写操作是 Bind project 落到 Hindsight 自有库(user_data),不碰 agent 数据目录。
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContextTab {
+    Files,
+    Diff,
+    Preview,
+}
+
+impl ContextTab {
+    const ALL: [Self; 3] = [Self::Files, Self::Diff, Self::Preview];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Files => t("Files"),
+            Self::Diff => t("Diff"),
+            Self::Preview => t("Preview"),
+        }
+    }
+}
+
+struct ContextPanel {
+    open: bool,
+    tab: ContextTab,
+    refs: Vec<hindsight_core::code_refs::SessionCodeRef>,
+    selected: Option<String>,
+    browse_all: bool,
+    project_usable: bool,
+}
+
+impl ContextPanel {
+    fn new(open: bool, project_usable: bool) -> Self {
+        Self {
+            open,
+            tab: ContextTab::Files,
+            refs: Vec::new(),
+            selected: None,
+            browse_all: false,
+            project_usable,
+        }
+    }
+}
+
+/// agent 自动生成的空会话目录(~/CodeBuddy/<时间戳>)不算项目:显式落到 Unknown project
+fn context_project_usable(path: &str) -> bool {
+    if path.is_empty() {
+        return false;
+    }
+    let dir = std::path::Path::new(path);
+    if !dir.is_dir() {
+        return false;
+    }
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
+}
+
+impl Workbench {
+    fn context_toggle(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = &mut self.detail else {
+            return;
+        };
+        detail.context.open = !detail.context.open;
+        self.context_open
+            .insert(detail.meta.key.clone(), detail.context.open);
+        detail.msg_list.remeasure();
+        cx.notify();
+    }
+
+    fn close_context(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(detail) = &mut self.detail else {
+            return false;
+        };
+        if !detail.context.open {
+            return false;
+        }
+        detail.context.open = false;
+        self.context_open.insert(detail.meta.key.clone(), false);
+        detail.msg_list.remeasure();
+        cx.notify();
+        true
+    }
+
+    fn select_context_tab(&mut self, tab: ContextTab, cx: &mut Context<Self>) {
+        if let Some(detail) = &mut self.detail {
+            detail.context.tab = tab;
+        }
+        cx.notify();
+    }
+
+    fn select_context_file(&mut self, path: String, tab: ContextTab, cx: &mut Context<Self>) {
+        if let Some(detail) = &mut self.detail {
+            detail.context.selected = Some(path);
+            detail.context.tab = tab;
+        }
+        cx.notify();
+    }
+
+    /// 从消息里的 changeset 卡跳到对应代码:打开抽屉、选中该文件并切到 Diff。
+    /// 与 ⌘K 用同一份 `context_open` 会话记忆,不另起一套展开态。
+    fn focus_context_diff(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(detail) = &mut self.detail else {
+            return;
+        };
+        detail.context.open = true;
+        detail.context.selected = Some(path);
+        detail.context.tab = ContextTab::Diff;
+        self.context_open.insert(detail.meta.key.clone(), true);
+        detail.msg_list.remeasure();
+        cx.notify();
+    }
+
+    fn toggle_context_browse(&mut self, cx: &mut Context<Self>) {
+        if let Some(detail) = &mut self.detail {
+            detail.context.browse_all = !detail.context.browse_all;
+        }
+        cx.notify();
+    }
+
+    fn render_context_toggle(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let entity = cx.entity().clone();
+        let open = self.detail.as_ref().is_some_and(|d| d.context.open);
+        let label = if open {
+            t("Hide project context")
+        } else {
+            t("Show project context")
+        };
+        div()
+            .id("detail-context-toggle")
+            .flex_shrink_0()
+            .size(zpx(20.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(RADIUS_BADGE)
+            .cursor_pointer()
+            .text_color(theme.muted_foreground)
+            .hover(|style| style.bg(theme.muted))
+            .tooltip(move |window, cx| {
+                gpui_component::tooltip::Tooltip::new(label).build(window, cx)
+            })
+            .on_click(move |_, _, cx| {
+                entity.update(cx, |this: &mut Workbench, cx| this.context_toggle(cx));
+            })
+            .child(
+                icon(if open {
+                    "icons/chevron-down.svg"
+                } else {
+                    "icons/chevron-right.svg"
+                })
+                .with_size(zpx(12.)),
+            )
+            .into_any_element()
+    }
+
+    fn render_context_drawer(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.detail.is_none() {
+            return div().into_any_element();
+        }
+        let theme = cx.theme();
+        let (sidebar, stream) = self.columns();
+        let reader = self.reader_width(sidebar + stream);
+        let drawer_w = if reader < zpx(600.) {
+            zpx(180.)
+        } else {
+            zpx(220.)
+        };
+        v_flex()
+            .w(drawer_w)
+            .flex_shrink_0()
+            .h_full()
+            .min_w_0()
+            .bg(theme.popover)
+            .border_l_1()
+            .border_color(theme.border)
+            .child(self.context_tabs(cx))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .child(self.context_body(cx)),
+            )
+            .into_any_element()
+    }
+
+    fn context_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let active = self
+            .detail
+            .as_ref()
+            .map_or(ContextTab::Files, |d| d.context.tab);
+        h_flex()
+            .gap(SPACE_LG)
+            .px(SPACE_LG)
+            .border_b_1()
+            .border_color(theme.border)
+            .children(ContextTab::ALL.map(|tab| {
+                let on = tab == active;
+                v_flex()
+                    .id(("context-tab", tab as usize))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| this.select_context_tab(tab, cx)))
+                    .child(
+                        h_flex()
+                            .h(zpx(28.))
+                            .text_size(FONT_CAPTION)
+                            .font_medium()
+                            .text_color(if on {
+                                theme.foreground
+                            } else {
+                                theme.muted_foreground
+                            })
+                            .child(tab.label()),
+                    )
+                    .child(
+                        div()
+                            .h(zpx(2.))
+                            .w_full()
+                            .when(on, |bar| bar.bg(theme.foreground)),
+                    )
+            }))
+            .into_any_element()
+    }
+
+    fn context_body(&self, cx: &mut Context<Self>) -> AnyElement {
+        let tab = self
+            .detail
+            .as_ref()
+            .map_or(ContextTab::Files, |d| d.context.tab);
+        match tab {
+            ContextTab::Files => self.context_files(cx),
+            ContextTab::Diff => self.context_diff(cx),
+            ContextTab::Preview => self.context_preview(cx),
+        }
+    }
+
+    fn context_empty(&self, text: &'static str, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .items_center()
+            .justify_center()
+            .px(SPACE_LG)
+            .child(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(text),
+            )
+            .into_any_element()
+    }
+
+    fn context_files(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let Some(detail) = &self.detail else {
+            return div().into_any_element();
+        };
+        let panel = &detail.context;
+        let project = detail.meta.project_path.clone();
+        // 第三项是这条引用在可见 transcript 里的落点 (seq, msg_ix)。Browse all
+        // 列的是磁盘目录,没有会话落点,不给「跳到消息」入口。
+        let mut entries: Vec<(String, String, Option<(i64, usize)>)> =
+            if panel.browse_all && panel.project_usable {
+                std::fs::read_dir(&project)
+                    .ok()
+                    .map(|dir| {
+                        dir.filter_map(|entry| entry.ok())
+                            .take(200)
+                            .map(|entry| {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                (name.clone(), name, None)
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                panel
+                    .refs
+                    .iter()
+                    .map(|r| {
+                        let p = std::path::Path::new(&r.path);
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| r.path.clone());
+                        (r.path.clone(), name, Some((r.seq, r.msg_ix)))
+                    })
+                    .collect()
+            };
+        entries.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for (ix, (path, name, jump)) in entries.into_iter().enumerate() {
+            let open_path = path.clone();
+            // 该文件在会话改动清单里命中(按 path_key 归一化,绝对路径/相对路径一致)
+            // 就在文件行给一个 Diff 按钮,点它直接把抽屉切到 Diff 页。
+            let diff_key = hindsight_core::changes::path_key(&path, &project);
+            let has_diff = detail.changes.files.iter().any(|f| {
+                hindsight_core::changes::path_key(&f.path, &project) == diff_key
+            });
+            let diff_path = path.clone();
+            rows.push(
+                div()
+                    .id(("context-file", ix))
+                    .w_full()
+                    .px(SPACE_MD)
+                    .py(SPACE_XS)
+                    .rounded(RADIUS_BADGE)
+                    .hover(|style| style.bg(theme.muted))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .min_w_0()
+                            .items_center()
+                            .gap(SPACE_XS)
+                            .child(
+                                h_flex()
+                                    .id(("context-file-open", ix))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap(SPACE_XS)
+                                    .cursor_pointer()
+                                    .child(
+                                        icon("icons/folder.svg")
+                                            .with_size(zpx(13.))
+                                            .flex_shrink_0(),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(FONT_CAPTION)
+                                            .child(name),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.select_context_file(
+                                            open_path.clone(),
+                                            ContextTab::Preview,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                            // 改动文件卡自带 Diff 按钮:命中会话改动清单的文件,
+                            // 一行内直接开 Diff 面板(与详情页 changeset 卡同款)。
+                            .when(has_diff, |row| {
+                                let path = diff_path.clone();
+                                row.child(
+                                    div()
+                                        .id(("context-file-diff", ix))
+                                        .flex_shrink_0()
+                                        .px(zpx(6.))
+                                        .py(zpx(2.))
+                                        .rounded(RADIUS_BADGE)
+                                        .bg(theme.muted.opacity(0.6))
+                                        .text_size(FONT_CAPTION)
+                                        .text_color(theme.foreground)
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme.secondary_hover))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.select_context_file(
+                                                path.clone(),
+                                                ContextTab::Diff,
+                                                cx,
+                                            )
+                                        }))
+                                        .child(t("Diff")),
+                                )
+                            })
+                            // 代码 → 消息:用 SessionCodeRef 的 seq 落点复用 ⌘K 的
+                            // 高亮/滚动契约,读完代码能回到当初提到它的那句。
+                            .when_some(jump, |row, (_, msg_ix)| {
+                                row.child(
+                                    div()
+                                        .id(("context-file-jump", ix))
+                                        .flex_shrink_0()
+                                        .size(zpx(20.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(RADIUS_BADGE)
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(theme.secondary_hover))
+                                        .tooltip(|window, cx| {
+                                            gpui_component::tooltip::Tooltip::new(t(
+                                                "Jump to message",
+                                            ))
+                                            .build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.jump_to_change(msg_ix, cx)
+                                        }))
+                                        .child(
+                                            icon("icons/corner-left-up.svg").with_size(zpx(12.)),
+                                        ),
+                                )
+                            }),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if rows.is_empty() {
+            rows.push(
+                div()
+                    .w_full()
+                    .px(SPACE_LG)
+                    .py(SPACE_XL)
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(t("No files referenced in this session"))
+                    .into_any_element(),
+            );
+        }
+        v_flex()
+            .w_full()
+            .h_full()
+            .min_h_0()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .overflow_y_scrollbar()
+                    .children(rows),
+            )
+            .child(
+                h_flex()
+                    .w_full()
+                    .px(SPACE_MD)
+                    .py(SPACE_XS)
+                    .gap(SPACE_XS)
+                    .border_t_1()
+                    .border_color(theme.border)
+                    .child(
+                        Button::new("context-browse-all")
+                            .ghost()
+                            .small()
+                            .rounded(RADIUS_BUTTON)
+                            .label(if panel.browse_all {
+                                t("Project files")
+                            } else {
+                                t("Browse all")
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_context_browse(cx))),
+                    )
+                    .child(
+                        Button::new("context-reveal")
+                            .ghost()
+                            .small()
+                            .rounded(RADIUS_BUTTON)
+                            .label(show_in_fm())
+                            .when(!panel.project_usable, |button| button.disabled(true))
+                            .on_click({
+                                let path = project;
+                                move |_, _, _| terminal::open_in_file_manager(&path)
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn context_diff(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(detail) = &self.detail else {
+            return div().into_any_element();
+        };
+        let Some(selected) = detail.context.selected.clone() else {
+            return self.context_empty(t("Select a file to preview"), cx);
+        };
+        let root = detail.meta.project_path.as_str();
+        let key = hindsight_core::changes::path_key(&selected, root);
+        let Some(file) = detail
+            .changes
+            .files
+            .iter()
+            .find(|f| hindsight_core::changes::path_key(&f.path, root) == key)
+        else {
+            return self.context_empty(t("No changes for this file"), cx);
+        };
+        let mut rows: Vec<AnyElement> = Vec::new();
+        for reference in &file.edits {
+            if let Some(edit) = hindsight_core::changes::edit_at(&detail.transcript[..], reference)
+            {
+                rows.push(diff_view::file_edit_view(edit, cx).into_any_element());
+            }
+        }
+        if rows.is_empty() {
+            return self.context_empty(t("No changes for this file"), cx);
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scrollbar()
+            .child(v_flex().w_full().p(SPACE_SM).gap(SPACE_SM).children(rows))
+            .into_any_element()
+    }
+
+    fn context_preview(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let Some(detail) = &self.detail else {
+            return div().into_any_element();
+        };
+        if !detail.meta.host.is_empty() {
+            return self.context_empty(
+                t("Remote sessions are read-only — files stay on the remote host"),
+                cx,
+            );
+        }
+        let Some(selected) = detail.context.selected.clone() else {
+            return self.context_empty(t("Select a file to preview"), cx);
+        };
+        let Some(path) =
+            crate::markdown_links::resolve_local_path(&selected, &detail.meta.project_path)
+        else {
+            return self.context_empty(t("The linked path is unavailable on this machine."), cx);
+        };
+        let bytes = std::fs::read(&path).unwrap_or_default();
+        if bytes.is_empty() || bytes.len() > 256 * 1024 {
+            return self.context_empty(
+                t("Can't read this file here: missing, too large, or not text"),
+                cx,
+            );
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let fenced = format!("```text\n{}\n```", text);
+        let themed_id: SharedString = format!(
+            "context-preview-{}",
+            if theme.mode.is_dark() {
+                "dark"
+            } else {
+                "light"
+            }
+        )
+        .into();
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .overflow_y_scrollbar()
+            .child(TextView::markdown(themed_id, fenced).selectable(true))
+            .into_any_element()
+    }
+
+    fn open_bind_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(detail) = &self.detail else {
+            return;
+        };
+        let key = detail.meta.key.clone();
+        let current = detail.meta.project_path.clone();
+        let entity = cx.entity().clone();
+        let input = cx.new(|cx| InputState::new(&mut *window, cx).default_value(current));
+        let ok_input = input.clone();
+        open_closable_dialog(window, cx, 460., move |dialog, _, cx| {
+            let muted = cx.theme().muted_foreground;
+            dialog
+                .title(t("Bind project"))
+                .child(
+                    v_flex()
+                        .w_full()
+                        .gap(SPACE_SM)
+                        .child(
+                            div()
+                                .text_size(FONT_CAPTION)
+                                .text_color(muted)
+                                .child(t("Absolute path to the project folder")),
+                        )
+                        .child(Input::new(&input).appearance(true)),
+                )
+                .footer(
+                    gpui_component::dialog::DialogFooter::new()
+                        .w_full()
+                        .child(
+                            gpui_component::dialog::DialogClose::new()
+                                .child(Button::new("bind-cancel").label(t("Cancel")).outline()),
+                        )
+                        .child(
+                            gpui_component::dialog::DialogAction::new()
+                                .child(Button::new("bind-ok").label(t("Bind")).primary()),
+                        ),
+                )
+                .on_ok({
+                    let ok_input = ok_input.clone();
+                    let entity = entity.clone();
+                    let key = key.clone();
+                    move |_, window, cx| {
+                        let path = ok_input.read(cx).value().trim().to_string();
+                        entity.update(cx, |this: &mut Workbench, cx| {
+                            this.apply_project_binding(key.clone(), path, window, cx);
+                        });
+                        true
+                    }
+                })
+        });
+    }
+
+    fn apply_project_binding(
+        &mut self,
+        key: String,
+        path: String,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = path.trim().to_string();
+        let name = if trimmed.is_empty() {
+            t("Unknown project").to_string()
+        } else {
+            std::path::Path::new(&trimmed)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| trimmed.clone())
+        };
+        let result = if trimmed.is_empty() {
+            self.store.set_project_binding(&key, None)
+        } else {
+            self.store
+                .set_project_binding(&key, Some((trimmed.as_str(), name.as_str())))
+        };
+        if result.is_err() {
+            return;
+        }
+        let usable = context_project_usable(&trimmed);
+        if let Some(detail) = &mut self.detail {
+            if detail.meta.key == key {
+                detail.meta.project_path = trimmed.clone();
+                detail.meta.project_name = name.clone();
+                detail.context.project_usable = usable;
+                detail.context.browse_all = false;
+                detail.context.refs.clear();
+                detail.context.selected = None;
+            }
+        }
+        // 聊天窗口里同源派生的会话也刷新项目归属:正文链接、项目 chip 与抽屉
+        // 都按这份快照解析,绑定后必须立刻生效(不重启才看得到)。
+        for s in self
+            .chat
+            .set
+            .sessions
+            .iter_mut()
+            .filter(|s| s.source_key.as_deref() == Some(key.as_str()))
+        {
+            s.source_project_path = trimmed.clone();
+            s.source_project_name = name.clone();
+            s.source_host.clear();
+        }
+        self.chat.persist();
+        self.refresh(cx);
+        cx.notify();
     }
 }

@@ -3,6 +3,7 @@ pub mod changes;
 pub mod chat;
 pub mod cleanup;
 pub mod cli;
+pub mod code_refs;
 pub mod db;
 pub mod diff;
 pub mod mcp;

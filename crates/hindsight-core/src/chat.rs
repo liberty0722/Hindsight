@@ -1067,6 +1067,16 @@ pub struct ChatSessionData {
     /// 历史再次「在聊天窗口打开」时按此去重、切回已有副本。旧 JSON 无此字段为 None。
     #[serde(default)]
     pub source_key: Option<String>,
+    /// 派生来源会话的项目归属(派生时从 SessionMeta 快照下来)。聊天窗口的正文
+    /// 文件链接、项目 chip 与 Context 抽屉都按它解析,不重新查库;`Bind project`
+    /// 成功后由 GUI 同步刷新。旧持久化 JSON 无这些字段时反序列化为空串。
+    #[serde(default)]
+    pub source_project_path: String,
+    #[serde(default)]
+    pub source_project_name: String,
+    /// 非空 = 远程会话,正文路径不在本机打开(与只读详情页同一套规则)
+    #[serde(default)]
+    pub source_host: String,
 }
 
 impl ChatSessionData {
@@ -1083,6 +1093,9 @@ impl ChatSessionData {
             error: None,
             cli_session_id: None,
             source_key: None,
+            source_project_path: String::new(),
+            source_project_name: String::new(),
+            source_host: String::new(),
         }
     }
 }
@@ -1197,6 +1210,9 @@ impl SessionSet {
             error: None,
             cli_session_id: None,
             source_key: Some(source_key.to_string()),
+            source_project_path: String::new(),
+            source_project_name: String::new(),
+            source_host: String::new(),
         });
         self.active_id = id;
         (id, true)
@@ -1766,6 +1782,48 @@ mod tests {
         assert_eq!(got[0].kind, ChatMessageKind::Normal);
         assert_eq!(got[1].role, ChatRole::Assistant);
         assert_eq!(got[2].role, ChatRole::System);
+    }
+
+    #[test]
+    fn derived_session_project_snapshot_round_trips_and_tolerates_old_json() {
+        let mut set = SessionSet::new(AgentId::Codebuddy, 0);
+        let (id, is_new) = set.open_from_source(
+            "codebuddy:proj:abc",
+            "排查卡顿".into(),
+            vec![],
+            AgentId::Codebuddy,
+        );
+        assert!(is_new);
+        // 状态机不查库:派生时项目快照为空,由 GUI 随后按 SessionMeta 填入
+        let s = set.get_mut(id).unwrap();
+        assert!(s.source_project_path.is_empty());
+        assert!(s.source_project_name.is_empty());
+        assert!(s.source_host.is_empty());
+        s.source_project_path = r"D:\MyProject\Hindsight".into();
+        s.source_project_name = "Hindsight".into();
+
+        // 写入后能随 chat_sessions.json 往返
+        let json = serde_json::to_string(&set).unwrap();
+        let restored: SessionSet = serde_json::from_str(&json).unwrap();
+        let s = restored.sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(s.source_project_path, r"D:\MyProject\Hindsight");
+        assert_eq!(s.source_project_name, "Hindsight");
+        assert!(s.source_host.is_empty());
+
+        // 旧持久化 JSON 完全没有这三个字段:回落空串,不能让历史会话加载失败
+        let mut old: serde_json::Value = serde_json::to_value(&set).unwrap();
+        for s in old["sessions"].as_array_mut().unwrap() {
+            let obj = s.as_object_mut().unwrap();
+            obj.remove("source_project_path");
+            obj.remove("source_project_name");
+            obj.remove("source_host");
+        }
+        let restored: SessionSet = serde_json::from_value(old).unwrap();
+        let s = restored.sessions.iter().find(|s| s.id == id).unwrap();
+        assert!(s.source_project_path.is_empty());
+        assert!(s.source_project_name.is_empty());
+        assert!(s.source_host.is_empty());
+        assert_eq!(s.source_key.as_deref(), Some("codebuddy:proj:abc"));
     }
 
     #[test]

@@ -1432,7 +1432,9 @@ fn command_names_binary(tc: &ToolCallView) -> bool {
             .join(" "),
         _ => return false,
     };
-    HINDSIGHT_BINARIES.iter().any(|bin| names_binary(&text, bin))
+    HINDSIGHT_BINARIES
+        .iter()
+        .any(|bin| names_binary(&text, bin))
 }
 
 fn ends_with_word(s: &str, word: &str) -> bool {
@@ -1646,21 +1648,31 @@ mod tests {
         );
         // 没有结构化输入可看时按预览判
         assert!(lookup("Bash", "cd repo && hindsight-cli projects", None));
-        assert!(lookup("Bash", "C:\\Hindsight\\hindsight-cli.exe sessions", None));
+        assert!(lookup(
+            "Bash",
+            "C:\\Hindsight\\hindsight-cli.exe sessions",
+            None
+        ));
         assert!(lookup(
             "Bash",
             "HINDSIGHT=/Applications/Hindsight.app/Contents/MacOS/hindsight-cli",
             None
         ));
         assert!(!lookup("Bash", "cargo test -p hindsight-core", None));
-        assert!(!lookup("Bash", "hindsight-cli-old --help && hindsight-clip", None));
+        assert!(!lookup(
+            "Bash",
+            "hindsight-cli-old --help && hindsight-clip",
+            None
+        ));
         assert!(!lookup("mcp__other__@@P_AHINDSIGHT@@_search", "", None));
         assert!(!lookup("Edit", "crates/hindsight/src/settings.rs", None));
         // 有结构化输入时只认 command 字段:读代码、搜代码提到 hindsight-cli 不是查询
         assert!(lookup(
             "Bash",
             "hindsight-cli search \"二维码\"",
-            Some(r#"{"command": "hindsight-cli search \"二维码\"", "description": "search history"}"#)
+            Some(
+                r#"{"command": "hindsight-cli search \"二维码\"", "description": "search history"}"#
+            )
         ));
         assert!(
             lookup(
@@ -1684,7 +1696,9 @@ mod tests {
             !lookup(
                 "Bash",
                 "man hindsight-cli-old",
-                Some(r#"{"command": "man hindsight-cli-old", "description": "hindsight-cli docs"}"#)
+                Some(
+                    r#"{"command": "man hindsight-cli-old", "description": "hindsight-cli docs"}"#
+                )
             ),
             "command 里没有整词就不算,哪怕 description 提到"
         );
