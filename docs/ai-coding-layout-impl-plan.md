@@ -1,154 +1,125 @@
-# B 方案实施方案（聊天页 Page::Chat 重构）
+# B 方案实施方案 v2（单壳 + 功能页并入右区）
 
-唯一依据：[ai-coding-layout-design.md](D:/MyProject/Hindsight/docs/ai-coding-layout-design.md)（12 条决策已定稿）。本方案只负责拆解落地，不新增设计；如果与设计文档冲突，以设计文档为准。
+唯一依据：[ai-coding-layout-design.md](D:/MyProject/Hindsight/docs/ai-coding-layout-design.md) v2（决策 1–10、12、14 沿用 v1；15–23 全部用户已定）。本方案只负责拆解落地，不新增设计；与设计文档冲突时以设计文档为准。
 
 ## 0. 总原则
 
-- 实施顺序沿用设计文档：先稳底盘，再换单横条顶栏和左右分栏，最后接右区（模式栏头、目录树、查看器）和左侧输入节点条。
-- 每个阶段单独提交。阶段结束时应用必须可用，`cargo check --workspace --all-targets`、clippy、`cargo test --workspace` 和改动文件的 `rustfmt --check` 都要通过。
-- 每个阶段先写回归守卫，确认守卫变红，再改代码让它转绿。布局类改动必须有 `#[gpui::test]` 无头 bounds 回归，并附自截图或人工视觉复核记录。
-- 元素 id 必须带实体维度（session_id、项目、路径哈希），不能随临时状态（收起、浮层开合、模式）变化。
-- 详情页 `render_detail` 和三栏 `render_context_drawer` 一字不动（决策 11）。
-- 一期不做 accept/reject、IDE 写操作和编辑器跳行（决策 12）。
+- 目标形态：全应用只有一个主界面（顶栏 + 左聊天 + 右功能区），启动即进入，右区默认文件浏览；右区六个模式「文件 差异 │ 记忆 技能 洞察 清理」；不设会话模式，切会话只走顶栏面包屑和 ⌘K；没有侧栏、底部图标条和整页切换。
+- 顺序：先把壳搭起来（左右分栏、右区常驻、模式注册表、按会话状态），再接文件浏览（启动默认模式必须先可用），再逐个迁入资料库模式并把详情页头部操作挪进顶栏 `[⋯]`，最后删除 `Page` / 侧栏 / 图标条 / 会话列表与详情整页，并切换启动入口。差异、节点条放在后面。
+- 每个阶段单独提交；阶段结束时应用必须可用，`cargo check --workspace --all-targets`、clippy、`cargo test --workspace`、改动文件 `rustfmt --check` 全部通过（历史格式差异不碰）。
+- 每个阶段先写回归守卫，确认变红，再改代码转绿。布局改动必须有 `#[gpui::test]` 无头 bounds 回归（两帧 draw），并在提交说明里记录人工视觉复核结果。
+- 元素 id 带实体维度（session_id、项目、路径哈希、模式名），不随收起、聚焦、浮层、模式切换等临时状态变化；`chat_layout_key` 只含 dark / zoom / width。
+- 迁入右区的各模式主体函数尽量原样复用，只换挂载点、去掉对侧栏的依赖；原详情页的功能按决策 23 拆到左聊天 / 差异 / 文件 / 顶栏 `[⋯]`，行为与原来一致。
+- 一期不做 accept/reject、IDE 写操作、编辑器跳行（决策 12）；全程只读，不写真实会话文件与项目源码。
 
-## 1. 现状与偏差
+## 1. 现状
 
-- 已提交 d987943：设计定稿，加上 [right_panel.rs](D:/MyProject/Hindsight/crates/hindsight/src/workbench/right_panel.rs) 数据/状态层（模式枚举、忽略目录、按需列目录、输入节点提取、项目派生、按项目隔离已打开文件，8 个测试）。这些可以直接复用。
-- 未提交的 2b 改动（workbench.rs 新增 `b_chat_right_panel`，新建 b_layout.rs）偏离了设计文档：
-  - 右区仍受 `chat_context_open` 控制，默认不常驻，违反 B5。
-  - 主体复用 `context_body`，数据源是会话引用，而设计文档写的是目录树（B15）。
-  - 侧栏未去，违反 B4。
-  - 守卫 `page_chat_keeps_context_drawer_contract` 锁死的方向与设计文档相反。
-- 可以保留的思路：`relative(0.6)` 相对父容器取宽、拷贝 Hsla 颜色以避开 E0502、gpui 无头量 bounds 的测试写法。
+已提交：
+- d987943：[right_panel.rs](D:/MyProject/Hindsight/crates/hindsight/src/workbench/right_panel.rs) 数据 / 状态层（`RightPanelMode`、`IGNORED_DIRS`、`list_dir_on_demand`、`extract_input_nodes`、`resolve_project_from_session`、`OpenFilesByProject`，8 个测试，目前 dead_code）。
+- d0943ac：v1 设计与实施方案。
+- fe79957（阶段 1）：聊天三段容器几何守卫、滚动 id 契约守卫。
+- a9e090a（阶段 2a）：聊天页单横条顶栏（agent / 模型 / 临时会话下拉 / 项目 / 设置 / 清空 / `[⋯]` 页面导航），聊天页去侧栏，`render_chat_tabs` 已删。
 
-## 2. 阶段 0：前置决定与清理
+与 v2 的偏差（截图里整页仍在的原因）：
+- `Page::initial()` 默认 `Sessions`，只有 `HINDSIGHT_START_PAGE=chat` 才进聊天页，所以冷启动仍是「全部会话」整页。
+- 主 Render 用 `.when(!changes_focus && page != Page::Chat, sidebar)`，其他页面照旧挂 224 侧栏（`render_sessions_nav` / `render_memory_nav` / `render_skills_nav`）和底部 `render_page_switch` 图标条。这是按 v1 决策 13 做的，v2 作废。
+- 2a 的 `[⋯]` 里 `nav(Page::…)` 跳整页、测试 `page_round_trip_keeps_active_chat_session` 基于整页往返，这两处在阶段 6 返工。
+- 2a 的会话下拉 `chat-conv-dd` 是临时实现，阶段 2b 换成面包屑分组树。
 
-1. 丢弃 2b 改动（已完成，2026-11-20）：已执行 `git checkout crates/hindsight/src/workbench.rs` 并删除 `b_layout.rs`，工作区回到 d987943。前面列出的可用思路在后续阶段重写。
-2. 纠正记忆卡 mem_56c51f_25b71c5（已完成，2026-11-20）：改为「右区默认常驻、按会话可收起；数据源是项目目录树；chevron 和 open_chat_file 迁移为展开右区并定位文件；宽度相对父容器取 60%；改布局前先写守卫」。
-3. 聊天页去掉侧栏后，页面导航放在哪里（已定方案 A，2026-11-20）：
-   - 页面切换入口（会话/记忆/技能/洞察/清理会话/设置）收进顶栏 `[⋯]` 菜单。
-   - 刷新/同步状态改成顶栏里的小转圈，只在进行中显示。
-   - 从 `[⋯]` 进入其他页面走现有 `show_page`。那些页面照旧显示 224px 侧栏和底部图标条，主体不改；底部 🗨 图标负责回到聊天页。
-   - 回到聊天页时，当前会话和右区状态保持不变。阶段 2 要补一条回归：聊天页 → 记忆页 → 聊天页，active 会话和 agent 不变。
-4. 面包屑分组树用懒加载（已定，2026-11-20）：平时只用侧栏现有的 12 条；打开下拉时，才查询该 agent 下的全部会话，按项目分组，组内按时间倒序；加载中显示占位。
+可复用：`relative(0.6)` 相对父容器取宽；`cx.theme()` 的 Hsla 先拷成局部变量避开 E0502；无头量 bounds 用 `on_children_prepainted`（挂在具体 div 上，不能挂 AnyElement）；源码契约守卫用 `concat!` 拆字面量避免匹配自身。
 
-## 3. 阶段 1：稳底盘与基线守卫（B13）
+## 2. 阶段 2b：面包屑分组树（B2、B2b、B17 前半、B25 会话部分）
 
-- 目标：在不改外观的前提下，给现有聊天三段容器补齐回归，作为后续重排的安全网。
-- 涉及位置：[chat.rs](D:/MyProject/Hindsight/crates/hindsight/src/workbench/chat.rs) 的 `chat_column_with_drawer`、`chat_message_layer`、`render_chat_messages`、`chat_layout_key`。
-- 测试：
-  - 逐会话：顶栏、消息区、输入区的 bounds 互不重叠，消息区高度 > 0。
-  - 消息滚动容器 id 含 session_id，切换会话和收起状态时 id 保持稳定。
-  - 940×620、150% 缩放、浅色和深色下不塌缩。
-- 退出标准：基线测试全绿，提交「test: 聊天页底盘布局基线守卫」。
+- 用 `[ 项目 / 会话 ▾ ]` 面包屑替换 2a 的 `chat-conv-dd`。项目段是派生显示（决策 6），由当前会话 `project_path` 经 `resolve_project_from_session` 得出。
+- 点开才懒加载该 agent 全部会话（决策 14，不受 12 条上限），按项目分组、组内时间倒序；最上面一个「☆ 已收藏」分组（承接原会话侧栏的「已收藏」）；加载中显示占位；折叠态复用 `session_groups_collapsed`；点会话走 `open_sidebar_session_in_chat`；底部 `＋ 新建会话`。原「关闭会话」并入分组树当前行的行尾 `×`。
+- 这是唯一的切会话入口（决策 18），所以要保证任何时候都能点开，940 宽下面包屑过长时会话名截断、下拉照常。
+- 测试：分组计数正确、已收藏分组存在、未打开时不触发全量查询、切 agent 后分组刷新、点行后 active 会话与面包屑改变、顶栏仍单行。
+- 提交「feat(chat): 阶段2b 面包屑分组树（懒加载 + 已收藏）」。
 
-## 4. 阶段 2：单横条顶栏，Chat 页去侧栏（B1、B2、B2b、B3、B4）
+## 3. 阶段 3：左右分栏 + 右区常驻 + 模式注册表 + 按会话状态（B5、B6、B11、B13、B14、B19）
 
-- 新增 `render_chat_top_bar`，替代 `render_chat_header` 和 `render_chat_tabs`。一条横栏从左到右依次是：
-  - agent 下拉：复用 `selected_agent` 和 `sync_sidebar` 的联动。
-  - 面包屑「项目 › 会话」：项目段是派生显示（决策 6），由所选会话的 `project_path` 经 `resolve_project_from_session` 得出。点击弹出分组树 popover，按项目分组，折叠态复用 `session_groups_collapsed`，点会话走 `open_sidebar_session_in_chat`。三级联动关系是：agent → 项目 → 会话。
-  - 右侧：模型、`+` 新会话、⌘K、`[⋯]`（含页面导航，见阶段 0 第 3 条）。
-- 主 Render 改为 `.when(!self.changes_focus() && self.page != Page::Chat, sidebar)`。其他页面和详情页不变。
-- 逐会话页签退场。切换会话只走面包屑分组树和 ⌘K。
-- 测试：
-  - Chat 页没有侧栏元素，主区宽度等于视口宽度。
-  - 顶栏高度固定，不随内容换行。
-  - 切换 agent 后，面包屑和分组树同步刷新。
-  - 其他页面仍有侧栏。
-- 视觉：顶栏单行，在 940 宽下不溢出（溢出部分省略号截断）。
-- 退出标准：提交「feat(chat): 单横条顶栏 + 聊天页去侧栏」。
+- 新布局函数替代 `chat_column_with_drawer`：外层 v_flex（顶栏 shrink_0 + h_flex flex_1 min_h_0）；左栏 `w(relative(0.4))` = 28px 栏头 + `chat_message_layer` + 输入行；右栏 `w(relative(0.6))` = 28px 栏头 + 主体，`border_l_1`；两栏 `min_w_0`。60:40 固定（决策 1）。
+- 模式注册表：把 `RightPanelMode` 扩成六项 `Files / Diff / Memory / Skills / Insights / Cleanup`，分 `Workspace` / `Library` 两组；`mode_meta(mode)` 提供标题、分组、栏头右段操作、主体渲染入口。加新模式只加注册表一项（B19）。
+- 右栏头左段：两组纯文字 + 组间竖 hairline + 当前项 2px 线（决策 17）；右段渲染当前模式的操作，溢出时折进 `[⋯]`。
+- 按会话状态（决策 19）：`right_by_session: HashMap<source_key, RightSessionState>`，`RightSessionState { mode, collapsed, memory_filter, skills_filter }`；新会话默认 `{ Files, 展开, 筛选 = 该会话项目 }`（决策 20）。取代 `chat_context_open` 的显隐判定。切会话时整组还原；`right_focus`（`[聚焦 ⤢]`）是临时态，不进按会话状态。
+- 过渡期主体（本阶段只搭壳，不断链）：
+  - 文件：占位空态 + 若有 `open_chat_file` 指定的文件，用现有预览逻辑显示该文件（阶段 4 换成树 + 查看器）。
+  - 差异：占位；现有 `[差异]` 入口行为本阶段不改，阶段 7 再迁。
+  - 记忆 / 技能 / 洞察 / 清理：占位「阶段 5 迁入」，原整页入口本阶段仍保留可用。
+- chevron 改为切换当前会话的 `collapsed`；`open_chat_file` 改为「展开右区 + 切 Files + 记录目标文件」，不能断链。旧测试同步迁移。
+- 测试：两栏不重叠不塌缩、右/左 ≈1.5；两栏头 y 与高度相同；收起后左占满、展开恢复；聚焦后右占满；六个模式逐个切换两帧不 panic、主体在右栏内；会话 1 设记忆 + 收起、会话 2 设差异，来回切换各自还原；新会话默认 Files + 展开；切模式 / 收起 / 聚焦不改左聊天滚动容器 id；chevron 与文件链接都能展开右区并切到 Files。
+- 提交「feat(chat): 阶段3 左右 40:60 分栏 + 右区常驻 + 模式注册表 + 按会话状态」。
 
-## 5. 阶段 3：左右分栏和等高栏头（B5、B6、B13、B14）
+## 4. 阶段 4：文件浏览模式（B15、B16、B17、B8）
 
-- 新布局函数（替代 `chat_column_with_drawer`）：
-  - 外层 v_flex：顶栏（shrink_0），下面是 h_flex（flex_1、min_h_0）。
-  - 左栏 `w(relative(0.4))`：28px 栏头 + `chat_message_layer` + 输入区。
-  - 右栏 `w(relative(0.6))`：28px 栏头 + 主体，`border_l_1`。
-  - 两栏都加 `min_w_0`，父层必须是 flex，以免子元素的 flex_1 失效。
-  - 比例固定 60:40，不能拖动（决策 1）。
-- 两个栏头等高，底边 hairline 贯通。左栏头先放占位，阶段 6 再接节点条。
-- 右区默认常驻。新增按会话的收起状态 `right_collapsed: HashMap<source_key, bool>`，替代 `chat_context_open` 判定：
-  - chevron 改为切换收起状态。
-  - `open_chat_file` 改为展开右区，切到对应模式并选中文件。
-  - 旧测试同步迁移。
-- `[聚焦 ⤢]`（决策 10）：隐藏左聊天，右区占满。
-- 测试：
-  - 两栏 bounds 不重叠、不塌缩，右/左宽度 ≈ 1.5。
-  - 两个栏头的 y 和高度相同。
-  - 收起后左栏占满；展开后恢复。
-  - 聚焦后右栏占满。
-  - chevron 和文件链接都能打开右区。
-  - 滚动容器 id 不随收起状态变化。
-- 退出标准：提交「feat(chat): 左右 40:60 分栏 + 等高栏头 + 右区常驻」。
+启动默认模式，必须在删除整页（阶段 6）之前完成。
+- 状态 `RightPanelState`：按项目的 `expanded_dirs` 与 `dir_cache`（展开时才调用 `list_dir_on_demand` 读一次，不每帧读）、`OpenFilesByProject`（决策 5）、`active_file`、树收起态。
+- 主体 = 目录树 ≈220 + 查看器 ≈488：树按需展开、忽略 `IGNORED_DIRS`（决策 4），行 id 用路径哈希；查看器只读预览，无小切换（挂法①）；从 `context_preview` 抽出 `preview_file(path, project)` 共用；已打开文件为一排小页签，切项目换成该项目自己的一组。
+- 改动标记：树节点 / 已打开文件按 `detail.changes.files` 的 `path_key` 叠 `[差异]`，点击暂走现有入口，阶段 7 改为切 Diff。
+- 栏头右段：项目名、`[Q]` 搜文件、`[◂]` 收树。
+- 空态：无会话显示「还没有会话」+ `＋ 新建会话`；有会话无项目显示「Unknown project」+ `[Bind project]`（复用 `project_usable`）。
+- 三级联动（决策 6）：切会话 / 切 agent → 项目派生 → 树重新绑定，已打开文件按项目还原。
+- 测试：忽略目录不出现；展开只读一次（计数）；切项目已打开文件隔离；改动节点有标记；两种空态；行 id 稳定；树与查看器 bounds 不重叠；文件链接 `chat.rs:42` 打开并选中该文件。
+- 提交「feat(chat): 阶段4 右区文件浏览（目录树 + 只读查看器）」。
 
-## 6. 阶段 4：右区文件浏览模式（B19、B15、B16、B17、B11、B8）
+## 5. 阶段 5：资料库模式迁入 + 当前会话操作（B21–B25、决策 23）
 
-- 状态 `RightPanelState`（新增到 Workbench）：
-  - 按会话记忆当前模式（`RightPanelMode`）。
-  - 按项目记录 expanded_dirs 和 dir_cache。目录只在展开时调用 `list_dir_on_demand` 读一次，不能每帧读文件系统。
-  - `OpenFilesByProject`：已打开文件按项目隔离保留（决策 5）。
-  - active_file 和目录树收起状态。
-- 右栏头左段是模式切换器（决策 2）：`[文件浏览][差异][＋]`，`[＋]` 只是占位（决策 3）；右段放当前模式的操作，由 `mode_meta` 提供。
-- 主体是「目录树 + 查看器」：
-  - 目录树按需展开，忽略 `IGNORED_DIRS`（决策 4）。行 id 用路径哈希。
-  - 查看器默认只读预览，不设小切换（挂法 1）。从 `context_preview` 抽出 `preview_file(path, project)` 共用，详情页行为保持不变。
-  - 已打开文件显示为一排小页签，切换项目时换成该项目自己的一组。
-- 改动标记：在树节点和已打开文件上叠加 `[差异]` 标记，按 `detail.changes.files` 的 `path_key` 匹配。点击切到差异模式并定位到该文件。
-- 回退：取不到 project_path 时，显示「Unknown project」和 `[Bind project]`，复用 `project_usable` 的判定。
-- 聊天正文的文件链接（B8）经 `open_chat_file` 在右区打开。
-- 测试：
-  - 忽略目录不出现。
-  - 展开只读一次目录（计数）。
-  - 切换项目后已打开文件隔离。
-  - 带改动的节点有标记。
-  - 无项目时出现回退。
-  - 行 id 稳定。
-  - 树和查看器的 bounds 不重叠。
-- 退出标准：提交「feat(chat): 右区文件浏览模式（目录树 + 只读查看器）」。
+每项一个子提交（5a–5e），顺序按风险从低到高。迁入后原整页入口仍保留，到阶段 6 统一删除，保证每个子提交应用都可用。
 
-## 7. 阶段 5：差异模式（B7、B9、B10、B12）
+- 公共：`set_right_mode(mode)` 承接原 `show_page` 副作用（进洞察 `reload_insights`、进记忆 `reload_memories`）并写回当前会话的 `RightSessionState.mode`；原侧栏导航改为该模式栏头右段的筛选下拉（B25），筛选值存进当前会话的 `RightSessionState`，筛选只影响列表、不改顶栏 agent（决策 21）。
+- 5a 记忆（B21）：`render_memory` 主体改为「列表 ≈240 + 阅读面 ≈468」，940 宽时列表 200；筛选下拉承接 `render_memory_nav`（All Memory / User memory / 按 Agent / 按项目）+ `[⟳]`；会话第一次进入时筛选默认该会话项目。
+- 5b 技能（B22）：结构同记忆，`[范围 ▾]` 承接 `render_skills_nav`。
+- 5c 洞察（B23）：`render_insights` 卡片按宽度换行（708 两列、564 一列）；栏头 `[近 30 天 ▾][⟳][⤢]`。
+- 5d 当前会话操作（决策 23，详情页取消）：
+  - 顶栏 `[⋯]` 新增「当前会话」分组：导出 Markdown、在文件管理器显示、绑定项目、复制路径 / ID / 交接、收藏 / 取消收藏、删除（复用 `render_detail` 头部菜单的回调，远程会话不出现删除，规则不变）。
+  - 不做详情替代视图、不做会话内搜索；改动由差异模式（阶段 7）、引用文件由文件模式（阶段 4）覆盖。
+- 5e 清理（B24，决策 22）：`render_cleanup` 作为独立模式，`cleanup.open` 改由「当前模式 = Cleanup」决定；栏头 `[规则 ▾] 已选 N [清理]`，清理前确认行为不变。
+- ⌘K：搜索面板默认页签由 `Page` 改为由当前模式映射；Sessions 结果 → 加载进左聊天；Memory / Skills 结果 → 切到对应模式并定位。
+- 测试（每个子提交）：切入该模式两帧不 panic、主体在右栏内不塌缩；副作用被触发（计数或状态断言）；筛选下拉改变列表且按会话保存；`[⋯]` 当前会话各项回调与原详情页一致；清理选择计数；⌘K 映射。
+- 提交「feat(right): 阶段5a–5e 记忆 / 技能 / 洞察迁入右区、当前会话操作、清理模式」。
 
-- 复用 [changes_view.rs](D:/MyProject/Hindsight/crates/hindsight/src/workbench/changes_view.rs) 的 `side_by_side_body` 以及 `panel.merged` / `MergedView::Full`。需要时按需调用 `open_detail` 准备 `detail.changes`。
-- 宽度：去掉侧栏后右区约为 1180×0.6 ≈ 708，每侧约 354，满足 `MIN_SIDE_WIDTH`（300）时并排显示。不满足时退回内联，或提示使用 `[聚焦 ⤢]`。
-- 所有 `[差异]` 入口（树标记、聊天改动卡、文件链接）都切到差异模式（挂法 1）。
-- `[跳回消息]`（B12）：把 change 的 seq/msg_ix 映射到聊天消息索引。风险：聊天消息由 transcript 压平得到，不一定 1:1 对应，需要先写映射测试验证，失败时退化为跳到最近的一轮。
-- 测试：
-  - 宽 708 时两侧都 ≥ 300，并排显示。
-  - 940 宽时退回内联。
-  - 聚焦后切回并排。
-  - 各入口都切到差异模式。
-  - 映射用例。
-- 退出标准：提交「feat(chat): 右区差异模式（并排/内联自适应）」。
+## 6. 阶段 6：删除整页与侧栏，启动直进主界面（B3、B4、决策 15、16、18、20）
 
-## 8. 阶段 6：左栏头输入节点条（B18）
+- 主 Render 只渲染：顶栏 + 左聊天 + 右功能区（或聚焦态）；删掉 `render_sidebar`、`render_sessions_nav` / `render_memory_nav` / `render_skills_nav` 的侧栏外壳、`render_page_switch` 图标条及整页分派分支。
+- 删除会话整页：`render_session_list` 与 `render_detail` 不再挂载；头部菜单回调已在 5d 挪进 `[⋯]`，其余无引用代码删除（`changes_focus` 改为右区聚焦）。
+- 删除 `Page` 枚举、`Page::initial()`、`HINDSIGHT_START_PAGE`、`show_page`（调用点全部改 `set_right_mode` 或加载进左聊天）。
+- 启动：直接主界面；左聊天加载所选 agent 最近一条会话，没有则空白新会话；右区按该会话状态（新会话为 Files），文件浏览按阶段 4 空态处理。
+- 顶栏：`[⋯]` 去掉页面导航，保留「当前会话」分组 + 连接设置、清空当前会话、刷新全部；新增 `[⚙]` 调 `open_settings`（独立窗口不变，决策 16）；原 `chat-settings` / `chat-clear` 按钮并入这两处，顶栏仍单行；刷新进行中显示小转圈。
+- 返工 2a：删除 `page_round_trip_keeps_active_chat_session` 与 `page_label`，改为「切模式往返（文件 → 记忆 → 文件）active 会话与 agent 不变」。
+- 测试：源码契约守卫——主 Render 不再出现侧栏 / 图标条 / 会话列表 / 详情整页渲染调用；冷启动后无侧栏 bounds、主区宽度 = 视口宽度、新会话右区 = Files；`[⚙]` 触发设置窗口；`[⋯]` 不含页面项。
+- 提交「refactor: 阶段6 删除整页切换、侧栏与会话整页，启动直进主界面」。
 
-- 用 `extract_input_nodes(messages, 12)` 生成节点条，横向常驻在左栏头；超过 12 轮时折叠，点开浮层查看全部（决策 7，A+A1）。
-- 点击节点：滚动到对应一轮并短暂高亮。消息流本身不折叠（决策 8）。
-- 风险：消息容器是普通 overflow div 加 `ScrollHandle`，需要先确认能否用 `scroll_to_item`；不行就用子元素 bounds 计算偏移。
-- 浮层开合不能导致消息容器 id 变化。
-- 测试：
-  - 节点数等于用户输入轮数，超过 12 轮时出现折叠入口。
-  - 点击后滚动偏移指向目标轮。
-  - 浮层开合前后 id 不变。
-  - 栏头高度仍为 28。
-- 退出标准：提交「feat(chat): 左栏头输入节点条 + 浮层」。
+## 7. 阶段 7：差异模式（B7、B9、B10、B12）
 
-## 9. 阶段 7：键盘、窄窗口与收尾
+- 复用 [changes_view.rs](D:/MyProject/Hindsight/crates/hindsight/src/workbench/changes_view.rs) 的 `side_by_side_body` 与 `panel.merged` / `MergedView::Full`；按当前会话后台 `open_detail` 准备 `detail.changes`，加载中占位。差异模式顶部按文件列出本会话改动（承接原改动面板）。
+- 右区 708 每侧 354 ≥ `MIN_SIDE_WIDTH`(300) 并排；不足退回内联或提示 `[聚焦 ⤢]`。
+- 所有 `[差异]` 入口（树标记、改动卡、文件链接）统一切到 Diff 并定位（挂法①）。
+- `[跳回消息]`：change 的 seq / msg_ix 映射到聊天消息索引；先写映射测试，失败退化为跳最近一轮。
+- 测试：708 并排、564 内联、聚焦后并排；各入口切到 Diff；文件列表与原改动面板一致；映射用例。
+- 提交「feat(right): 阶段7 差异模式（并排 / 内联自适应）」。
 
-- Esc 收起顺序：节点浮层 → 差异模式 → 聚焦 → 右区。
-- 底部左右不对称（决策 9）：输入区只在左栏，右栏主体占到底。
-- 窄窗口：最小 940×620 下全流程可用，不出现叠字、滚动失效或 header 消失。
-- 清理：
-  - 去掉 right_panel.rs 的 `#![allow(dead_code)]`。
-  - 删除不再使用的 `render_chat_tabs` 和旧的 drawer 分支（详情页 `render_context_drawer` 保留）。
-  - 同步 DESIGN.md。
-- 验证：跑完设计文档「验证要求」里的全部自动化检查和无头回归，再走人工视觉清单（浅色/深色、150% 缩放、940×620、多会话切换、多项目切换）。
-- 退出标准：提交「chore(chat): B 方案收尾与验证」。
+## 8. 阶段 8：左栏头输入节点条（B18）
+
+- `extract_input_nodes(messages, 12)` 生成节点条，横向常驻左栏头，>12 轮折叠，浮层看全部（决策 7）；点节点滚到该轮并短暂高亮，消息流不折叠（决策 8）。
+- 风险：先确认 `ScrollHandle` 能否 `scroll_to_item`，不行用子元素 bounds 算偏移；浮层开合不改消息容器 id。
+- 测试：节点数 = 用户输入轮数、>12 出现折叠入口、点击后偏移指向目标轮、浮层前后 id 不变、栏头高仍 28。
+- 提交「feat(chat): 阶段8 左栏头输入节点条 + 浮层」。
+
+## 9. 阶段 9：键盘、窄窗口与收尾
+
+- Esc 顺序：节点浮层 → 聚焦 → 差异模式（回到该会话上一个模式）。
+- 底部左右不对称（决策 9）；940×620 下六个模式全流程可用，无叠字、滚动失效、header 消失。
+- 清理：去掉 right_panel.rs 的 `#![allow(dead_code)]`；删除不再使用的旧 drawer 分支与死代码；同步 `DESIGN.md`（页面结构、栏头语言、模式列表）。
+- 验证：设计文档「验证要求」全部自动化 + 无头回归；人工视觉清单（冷启动、六个模式栏头、1180 / 940、浅色 / 深色、150% 缩放、多会话 / 多项目 / 多 agent 切换时右区按会话还原、`[⚙]` 设置窗口、`[⋯]` 当前会话操作）。
+- 提交「chore: B 方案 v2 收尾与验证」。
 
 ## 10. 风险与回滚
 
-- 底盘翻车（叠字、滚动、header 消失）：阶段 1 的守卫兜底。每个阶段单独提交，出问题时 `git revert` 该阶段即可。
-- 目录读取性能：只按需读，加缓存，单目录条目设上限，忽略大目录。
-- 差异数据依赖 `open_detail`：在后台准备，加载中显示占位，不阻塞聊天。
-- 跳回消息映射不准：先测后接，退化为跳到最近一轮。
-- GUI 视觉无法在 CI 中自动验收：每个阶段结束都要做人工复核，并在提交说明里记录。
+- 底盘翻车（叠字、滚动、header 消失）：阶段 1 守卫 + 每个模式迁入时的 bounds 守卫兜底；每阶段 / 子阶段单独提交，出问题 `git revert` 该提交。
+- 整页函数依赖整窗宽度与侧栏状态：迁入时逐个检查高度链（父 flex、`min_h_0`、`min_w_0`）和内部写死宽度；先迁结构最简单的记忆，验证套路后再迁其他。
+- 删除详情页时漏掉头部操作：5d 前先列出 `render_detail` 头部按钮与菜单项清单，逐项在 `[⋯]` 对照测试；阶段 6 删除前清单必须全部有去处。
+- 删除 `Page` 牵连面大（搜索、键盘、设置、清理、测试）：放在阶段 6 集中做，之前阶段新老入口并存，保证可回退。
+- 按会话状态膨胀：`right_by_session` 只存打开过的会话，会话关闭时一并清掉。
+- 目录读取性能：只按需读、缓存、单目录条目上限、忽略大目录。
+- 差异数据依赖 `open_detail`：后台准备，不阻塞聊天。
+- GUI 视觉无法在 CI 自动验收：每阶段结束人工复核并记入提交说明。
