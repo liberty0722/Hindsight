@@ -580,7 +580,6 @@
   "Set a model and API base URL in chat settings first.": "请先在连接设置里配置模型与接口地址。",
   "New conversation": "新对话",
   "Conversation": "对话",
-  "Close conversation": "关闭对话",
   "Base URL": "接口地址",
   "Model ID": "模型 ID",
   "API Key": "API Key",

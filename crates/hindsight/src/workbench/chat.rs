@@ -384,6 +384,10 @@ impl ChatState {
         cx.notify();
     }
 
+    // 阶段 2b 起分组树不再放「关闭对话」按钮(用户 2026-11-20:点击别处即关闭,
+    // 该按钮多余),本方法暂无调用点;能力不删,阶段 6 删整页时与 ⌘K 一并清理,
+    // 先放行避免 dead_code 噪声。
+    #[allow(dead_code)]
     pub(super) fn close_session(
         &mut self,
         id: u64,
@@ -1055,7 +1059,8 @@ impl Workbench {
 
     /// 分组树内容:加载中占位;否则 group_chat_tree 聚合 → 已收藏置顶 + 按项目折叠。
     /// 点会话行走 open_sidebar_session_in_chat(后台加载转录→派生聊天窗口→切 Chat);
-    /// 底部 ＋ 新建会话;会话被收藏时行首有标记。折叠态复用 session_groups_collapsed。
+    /// 新建会话统一走顶栏 +(不在此放按钮);会话被收藏时行首有标记。
+    /// 折叠态复用 session_groups_collapsed。
     fn render_chat_tree_body(&self, entity: &Entity<Workbench>, cx: &App) -> AnyElement {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
@@ -1076,7 +1081,6 @@ impl Workbench {
             .source_key
             .clone()
             .unwrap_or_default();
-        let many_windows = self.chat.set.sessions.len() > 1;
         let mut col = v_flex()
             .id("chat-tree-body")
             .w(px(320.))
@@ -1188,56 +1192,6 @@ impl Workbench {
                     .into_any_element();
                 col = col.child(row);
             }
-        }
-        let add_e = entity.clone();
-        col = col
-            .child(div().w_full().border_t_1().border_color(theme.border))
-            .child(
-                h_flex()
-                    .id("chat-tree-new")
-                    .w_full()
-                    .px(SPACE_SM)
-                    .py(SPACE_XS)
-                    .items_center()
-                    .hover(|s| s.bg(theme.muted.opacity(0.3)))
-                    .rounded(px(4.))
-                    .child(
-                        div()
-                            .text_size(FONT_CAPTION)
-                            .text_color(theme.primary)
-                            .child(format!("＋ {}", t("New conversation"))),
-                    )
-                    .on_click(move |_, window, cx| {
-                        add_e.update(cx, |this: &mut Workbench, cx| {
-                            this.chat.add_session(window, cx);
-                        });
-                    }),
-            );
-        // 多窗口时保留「关闭当前会话」(原标签栏 × 的能力)。
-        if many_windows {
-            let close_e = entity.clone();
-            col = col.child(
-                h_flex()
-                    .id("chat-tree-close")
-                    .w_full()
-                    .px(SPACE_SM)
-                    .py(SPACE_XS)
-                    .items_center()
-                    .hover(|s| s.bg(theme.muted.opacity(0.3)))
-                    .rounded(px(4.))
-                    .child(
-                        div()
-                            .text_size(FONT_CAPTION)
-                            .text_color(muted)
-                            .child(t("Close conversation")),
-                    )
-                    .on_click(move |_, window, cx| {
-                        close_e.update(cx, |this: &mut Workbench, cx| {
-                            let id = this.chat.set.active_id;
-                            this.chat.close_session(id, window, cx);
-                        });
-                    }),
-            );
         }
         col.into_any_element()
     }
@@ -2494,10 +2448,24 @@ mod tests {
             chat.contains("open_sidebar_session_in_chat"),
             "分组树点会话行须加载进左聊天"
         );
-        assert!(
-            chat.contains("close_session(id"),
-            "分组树底部须能关闭当前会话"
-        );
+    }
+
+    /// 守卫(用户 2026-11-20 反馈):新建统一走顶栏 +,分组树内不再放
+    /// 「＋ 新对话 / 关闭对话」两个底部按钮,关闭能力不从分组树触发。
+    /// 用 concat! 拆敏感串,避免 include_str! 自指命中让 !contains 恒 false。
+    #[test]
+    fn breadcrumb_tree_has_no_new_or_close_buttons() {
+        let chat = include_str!("chat.rs");
+        let new_btn = concat!("chat-tree", "-new");
+        let close_btn = concat!("chat-tree", "-close");
+        let close_label = concat!("Close", " conversation");
+        assert!(!chat.contains(new_btn), "分组树内不再放 新建会话(统一走顶栏 +)");
+        assert!(!chat.contains(close_btn), "分组树内不再放 关闭对话 按钮");
+        assert!(!chat.contains(close_label), "分组树内不再引用 关闭对话 词条");
+        let top_new = concat!("chat-new", "-tab");
+        assert!(chat.contains(top_new), "顶栏 + 新建会话仍是唯一新建入口");
+        let add_call = concat!("this.chat.add_session", "(window, cx)");
+        assert!(chat.contains(add_call), "顶栏 + 仍调用 add_session 新建会话");
     }
 
     /// 守卫(设计图 1g 往返):从聊天页经 [⋯] 进记忆页再回聊天页,active 会话
