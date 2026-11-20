@@ -19,29 +19,39 @@
 - d0943ac：v1 设计与实施方案。
 - fe79957（阶段 1）：聊天三段容器几何守卫、滚动 id 契约守卫。
 - a9e090a（阶段 2a）：聊天页单横条顶栏（agent / 模型 / 临时会话下拉 / 项目 / 设置 / 清空 / `[⋯]` 页面导航），聊天页去侧栏，`render_chat_tabs` 已删。
+- e9eb630（阶段 2b）：顶栏面包屑分组树（懒加载全量会话 + 已收藏置顶 + 按项目折叠）替换 2a 的临时 `chat-conv-dd`。
+- 163850a（阶段 2b 修正）：分组树去掉「＋ 新建会话 / 关闭对话」按钮，新建统一走顶栏 `+`（守卫 `breadcrumb_tree_has_no_new_or_close_buttons`）。
+- e534a88（阶段 3 数据层）：右区六模式注册表（`RightPanelMode` / `mode_meta` / `ModeMeta` / `ModeGroup` / `RightOps` / `RightView`）+ 按会话右区状态（`RightSessionState` / `RightStateBySession`），纯逻辑、仍 dead_code，**渲染接线未做**。
+- f9cf600（整窗统一自绘标题栏）：隐藏系统原生 caption；Chat 页由聊天工具栏兼任自绘栏（中间拖拽 + 右端窗口按钮）、其它页挂全宽 `window_titlebar`，合并成 1 栏（用户 2026-11-20「两行并一栏」）。
+- 831328a：面包屑分组树每组默认展开、每组最多 5 条会话、超出显示「展开更多 (N)」、弹出层加高。
 
-与 v2 的偏差（截图里整页仍在的原因）：
+当前进度：阶段 1 / 2a / 2b 已完成；阶段 3 **仅数据层完成、渲染接线未做**；阶段 4–9 未开始。
+
+与 v2 的偏差（截图里整页仍在的原因，属阶段 6 目标、当前代码仍如此）：
 - `Page::initial()` 默认 `Sessions`，只有 `HINDSIGHT_START_PAGE=chat` 才进聊天页，所以冷启动仍是「全部会话」整页。
 - 主 Render 用 `.when(!changes_focus && page != Page::Chat, sidebar)`，其他页面照旧挂 224 侧栏（`render_sessions_nav` / `render_memory_nav` / `render_skills_nav`）和底部 `render_page_switch` 图标条。这是按 v1 决策 13 做的，v2 作废。
 - 2a 的 `[⋯]` 里 `nav(Page::…)` 跳整页、测试 `page_round_trip_keeps_active_chat_session` 基于整页往返，这两处在阶段 6 返工。
-- 2a 的会话下拉 `chat-conv-dd` 是临时实现，阶段 2b 换成面包屑分组树。
+- 2a 的会话下拉 `chat-conv-dd` 已被阶段 2b 的面包屑分组树替换完成；分组树内不再放新建 / 关闭按钮。
 
 可复用：`relative(0.6)` 相对父容器取宽；`cx.theme()` 的 Hsla 先拷成局部变量避开 E0502；无头量 bounds 用 `on_children_prepainted`（挂在具体 div 上，不能挂 AnyElement）；源码契约守卫用 `concat!` 拆字面量避免匹配自身。
 
-## 2. 阶段 2b：面包屑分组树（B2、B2b、B17 前半、B25 会话部分）
+## 2. 阶段 2b：面包屑分组树（B2、B2b、B17 前半、B25 会话部分）〔已完成〕
 
-- 用 `[ 项目 / 会话 ▾ ]` 面包屑替换 2a 的 `chat-conv-dd`。项目段是派生显示（决策 6），由当前会话 `project_path` 经 `resolve_project_from_session` 得出。
-- 点开才懒加载该 agent 全部会话（决策 14，不受 12 条上限），按项目分组、组内时间倒序；最上面一个「☆ 已收藏」分组（承接原会话侧栏的「已收藏」）；加载中显示占位；折叠态复用 `session_groups_collapsed`；点会话走 `open_sidebar_session_in_chat`；底部 `＋ 新建会话`。原「关闭会话」并入分组树当前行的行尾 `×`。
+- 〔已完成 e9eb630〕用 `[ 项目 / 会话 ▾ ]` 面包屑替换 2a 的 `chat-conv-dd`。项目段是派生显示（决策 6），由当前会话 `project_path` 经 `resolve_project_from_session` 得出。
+- 〔已完成〕点开才懒加载该 agent 全部会话（决策 14，不受 12 条上限），按项目分组、组内时间倒序；最上面一个「☆ 已收藏」分组（承接原会话侧栏的「已收藏」）；加载中显示占位；折叠态复用 `session_groups_collapsed`；点会话走 `open_sidebar_session_in_chat`。
+- 〔已按用户 2026-11-20 反馈修正 163850a + 831328a〕分组树内**不放**「＋ 新建会话 / 关闭对话」按钮（新建统一走顶栏 `+`，点旁边即关闭；守卫 `breadcrumb_tree_has_no_new_or_close_buttons`）；每个项目组默认展开、最多展示 5 条会话，超出显示「展开更多 (剩余数)」；弹出层加高。
 - 这是唯一的切会话入口（决策 18），所以要保证任何时候都能点开，940 宽下面包屑过长时会话名截断、下拉照常。
 - 测试：分组计数正确、已收藏分组存在、未打开时不触发全量查询、切 agent 后分组刷新、点行后 active 会话与面包屑改变、顶栏仍单行。
 - 提交「feat(chat): 阶段2b 面包屑分组树（懒加载 + 已收藏）」。
 
-## 3. 阶段 3：左右分栏 + 右区常驻 + 模式注册表 + 按会话状态（B5、B6、B11、B13、B14、B19）
+## 3. 阶段 3：左右分栏 + 右区常驻 + 模式注册表 + 按会话状态（B5、B6、B11、B13、B14、B19）〔数据层已完成，渲染接线待做〕
+
+> 数据层已落地（e534a88）：`RightPanelMode` 六项 + `mode_meta` 注册表 + `ModeGroup`/`RightOps`/`RightView`/`ModeMeta` + 按会话 `RightSessionState`/`RightStateBySession`（模式、收起、记忆·技能筛选），纯逻辑、带单测、仍 dead_code。本阶段只做 **GPUI 渲染接线**：把这些状态和注册表接到真实的两栏布局与右区栏头上，接线后删除 `right_panel.rs` 模块级 `#![allow(dead_code)]`。
 
 - 新布局函数替代 `chat_column_with_drawer`：外层 v_flex（顶栏 shrink_0 + h_flex flex_1 min_h_0）；左栏 `w(relative(0.4))` = 28px 栏头 + `chat_message_layer` + 输入行；右栏 `w(relative(0.6))` = 28px 栏头 + 主体，`border_l_1`；两栏 `min_w_0`。60:40 固定（决策 1）。
-- 模式注册表：把 `RightPanelMode` 扩成六项 `Files / Diff / Memory / Skills / Insights / Cleanup`，分 `Workspace` / `Library` 两组；`mode_meta(mode)` 提供标题、分组、栏头右段操作、主体渲染入口。加新模式只加注册表一项（B19）。
+- 模式注册表：直接复用 `RightPanelMode::ALL` / `mode_meta(mode)` 的 `title` / `group` / `right_ops` / `view` / `state_key`（数据层已就绪，无需再扩枚举）；栏头左段遍历 `ALL` 生成纯文字项，组间按 `ModeGroup` 插竖 hairline。加新模式只加注册表一项（B19）。
 - 右栏头左段：两组纯文字 + 组间竖 hairline + 当前项 2px 线（决策 17）；右段渲染当前模式的操作，溢出时折进 `[⋯]`。
-- 按会话状态（决策 19）：`right_by_session: HashMap<source_key, RightSessionState>`，`RightSessionState { mode, collapsed, memory_filter, skills_filter }`；新会话默认 `{ Files, 展开, 筛选 = 该会话项目 }`（决策 20）。取代 `chat_context_open` 的显隐判定。切会话时整组还原；`right_focus`（`[聚焦 ⤢]`）是临时态，不进按会话状态。
+- 按会话状态（决策 19）：Workbench 增加字段 `right_by_session: RightStateBySession`（数据层 e534a88 已提供该类型及 `get`/`set`/`set_mode`/`set_collapsed`）；`RightSessionState { mode, collapsed, memory_filter, skills_filter }`，新会话 `Default` = `{ Files, 展开, 空筛选→渲染层默认该会话项目 }`（决策 20）。取代 `chat_context_open` 的显隐判定。切会话时整组还原；`right_focus`（`[聚焦 ⤢]`）是临时态，不进按会话状态。
 - 过渡期主体（本阶段只搭壳，不断链）：
   - 文件：占位空态 + 若有 `open_chat_file` 指定的文件，用现有预览逻辑显示该文件（阶段 4 换成树 + 查看器）。
   - 差异：占位；现有 `[差异]` 入口行为本阶段不改，阶段 7 再迁。

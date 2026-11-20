@@ -129,12 +129,19 @@ B 方案 v2 = **整个应用只有一个主界面**：顶部功能栏（单横�
  │     ● cli的原理是啥?        ← 当前会话  │
  │       这里面为啥还是残留之前…           │
  │       会话中找不到项目文件夹            │
- │ ▸ R6Game (7)                            │
- │ ＋ 新建会话                             │
+ │ ▾ R6Game (12)                           │
+ │     大赢家玩法是哪个面板…               │
+ │     调查防弹衣样式不符 Bug              │
+ │     夏日珍珠                            │
+ │     沙丘                                │
+ │     PVE建筑升级入口解锁优化             │
+ │     展开更多 (7)                        │
  └─────────────────────────────────────────┘
    点开时才查询该 agent 全部会话（不受 12 条上限），按项目分组、组内按时间倒序
    原会话侧栏的「已收藏」作为置顶分组；「按 Agent」由顶栏 [With ▾] 承担
    查询中显示「加载中」占位；点会话行 → 左聊天加载、项目随之确定、右区按该会话记忆还原
+   每个项目组默认展开、最多列 5 条会话，超出显示「展开更多 (N)」（N = 剩余条数）
+   新建会话统一走顶栏 [+]，分组树内不放新建 / 关闭按钮（点旁边即关闭）
 ```
 
 **设计图 1c · 会话详情页取消（决策 23，用户已定）**
@@ -271,7 +278,7 @@ B 方案 v2 = **整个应用只有一个主界面**：顶部功能栏（单横�
 
 **宽度**：全应用无侧栏后，1180 窗口右 ≈708 / 左 ≈472；940 窗口右 ≈564 / 左 ≈376。资料库模式在 564 宽下列表缩到 200，仍不够时用 `[聚焦 ⤢]`。
 
-**代码现实**：现在应用以 `Page` 枚举切整页，主 Render 在非聊天页挂 `render_sidebar`（含 `render_sessions_nav` / `render_memory_nav` / `render_skills_nav` 和底部 `render_page_switch` 图标条）；`Page::initial()` 默认 Sessions；设置是独立窗口（`open_settings` → `show_settings_window`）；清理是 `cleanup.open` 模式；⌘K 搜索面板按 `Page` 决定默认页签；详情页 `render_detail` 头部有导出 / 显示 / 绑定 / 复制 / 删除等菜单，主体含 `render_changes_panel` 与 `render_context_drawer`。v2 要把 `Page` 收敛为右区模式 `RightPanelMode`，删除整页切换、侧栏渲染和会话列表 / 详情整页。
+**代码现实**：现在应用以 `Page` 枚举切整页，主 Render 在非聊天页挂 `render_sidebar`（含 `render_sessions_nav` / `render_memory_nav` / `render_skills_nav` 和底部 `render_page_switch` 图标条）；`Page::initial()` 默认 Sessions；设置是独立窗口（`open_settings` → `show_settings_window`）；清理是 `cleanup.open` 模式；⌘K 搜索面板按 `Page` 决定默认页签；详情页 `render_detail` 头部有导出 / 显示 / 绑定 / 复制 / 删除等菜单，主体含 `render_changes_panel` 与 `render_context_drawer`。顶栏已统一为整窗自绘 1 栏（f9cf600）：隐藏系统原生 caption，Chat 页由聊天工具栏兼任自绘栏（中间拖拽 + 右端窗口按钮），其它页挂全宽 `window_titlebar`。v2 要把 `Page` 收敛为右区模式 `RightPanelMode`，删除整页切换、侧栏渲染和会话列表 / 详情整页。
 
 **底盘风险（最高）**：聊天主窗口容器曾连续五轮翻车（叠字 → 滚动坏 → header 消失）。v2 的右区要承载六种模式，每个模式的主体原本是按整窗写的，放进右区后要逐个确认高度链（父层 flex、`min_h_0`、`min_w_0`）和滚动容器 id 带实体维度、不随模式 / 收起 / 聚焦抖动。每个模式迁入单独做、单独提交、先写守卫。
 
