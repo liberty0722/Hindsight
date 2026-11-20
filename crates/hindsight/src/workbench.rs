@@ -4539,6 +4539,39 @@ impl Workbench {
 
     /// 打开着的整页目的地顺带重载(refresh 与扫描终态都走这里);各页自己按住
     /// "扫描中且已有数据"的情形
+    /// 阶段 5 / B21–B25:右功能区主体按当前模式分派。资料库整页函数
+    /// (render_memory / render_skills / render_insights / render_cleanup)原样
+    /// 复用、只换挂载点;它们需 `&mut Context`,故由主 Render 在 `&mut` 侧
+    /// 预算好 `AnyElement` 再交给只读的 `render_chat`。Files 走阶段 4 的
+    /// 目录树 + 查看器;Diff 占位到阶段 7 迁入。
+    fn render_right_body(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        use right_panel::RightPanelMode;
+        match self.right_state().mode {
+            RightPanelMode::Files => self.render_right_files(cx),
+            RightPanelMode::Diff => div()
+                .id("right-diff-placeholder")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .text_size(FONT_CAPTION)
+                .text_color(cx.theme().muted_foreground)
+                .child(t("Diff"))
+                .child("阶段 7 迁入")
+                .into_any_element(),
+            RightPanelMode::Memory => self.render_memory(cx),
+            RightPanelMode::Skills => self.render_skills(cx),
+            RightPanelMode::Insights => self.render_insights(cx),
+            RightPanelMode::Cleanup => self.render_cleanup(window, cx),
+        }
+    }
+
     fn reload_page(&mut self, cx: &mut Context<Self>) {
         match self.page {
             // Skills:skill 与会话无关,会话扫描的事件不重扫,进页与页头 Refresh 才扫
@@ -6364,10 +6397,10 @@ impl Workbench {
             window.close_dialog(cx);
             return;
         }
-        // 停在当前页对应的那一栏;skill 在后台重扫一次(扫完命中自己补上)
+        // 阶段 5:默认页签由当前右区模式映射(不再单纯按 Page)。
         select_palette_tab(
             &self.palette_list,
-            SearchTab::for_page(self.page),
+            self.palette_mode_for_right(),
             window,
             cx,
         );
@@ -6571,11 +6604,43 @@ impl Workbench {
 
     /// 打开当前栏第 row 条搜索命中(回车与鼠标点击共用):会话定位到命中消息,记忆与 skill
     /// 落到各自的页、选中它
+    /// 阶段 5 / 决策 18、B25:⌘K 搜索面板默认页签由当前右区模式映射(迁移
+    /// 后不再由 Page 决定)。Chat 页时记忆/技能模式分别落在对应页签,其余
+    /// 落会话页签;其它整页保持原 for_page 行为。
+    fn palette_mode_for_right(&self) -> SearchTab {
+        if self.page != Page::Chat {
+            return SearchTab::for_page(self.page);
+        }
+        match self.right_state().mode {
+            right_panel::RightPanelMode::Memory => SearchTab::Memory,
+            right_panel::RightPanelMode::Skills => SearchTab::Skills,
+            _ => SearchTab::Sessions,
+        }
+    }
+
     fn open_palette_hit(&mut self, row: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.palette_list.read(cx).delegate().target(row) else {
             return;
         };
         window.close_dialog(cx);
+        // 阶段 5:聊天页的命中按右区语义分派——会话结果加载进左聊天,
+        // 记忆 / 技能结果切到对应右区模式并定位(原整页 reveal 仍作定位用)。
+        if self.page == Page::Chat {
+            match target {
+                PaletteTarget::Session { key, .. } => {
+                    self.open_sidebar_session_in_chat(key, window, cx);
+                }
+                PaletteTarget::Memory(key) => {
+                    self.set_right_mode(right_panel::RightPanelMode::Memory, cx);
+                    self.reveal_memory(key, cx);
+                }
+                PaletteTarget::Skill { name, dir } => {
+                    self.set_right_mode(right_panel::RightPanelMode::Skills, cx);
+                    self.reveal_skill(&name, dir, cx);
+                }
+            }
+            return;
+        }
         match target {
             PaletteTarget::Session { key, seq } => self.open_detail(&key, seq, window, cx),
             PaletteTarget::Memory(key) => self.reveal_memory(key, cx),
@@ -12552,9 +12617,10 @@ impl Render for Workbench {
                             Page::Skills => this.child(self.render_skills(cx)),
                             Page::Insights => this.child(self.render_insights(cx)),
                             Page::Chat => {
-                                // 阶段 3:右功能区常驻,左聊天 + 右栏 40:60 由
-                                // render_chat 内的两栏布局生成,不再注入可选抽屉。
-                                this.child(self.render_chat(cx))
+                                // 阶段 5:右区主体(资料库整页函数需 &mut Context)
+                                // 在 &mut 侧预算好,再交给只读的 render_chat 挂进常驻右栏。
+                                let right_body = self.render_right_body(window, cx);
+                                this.child(self.render_chat(cx, right_body))
                             }
                             Page::Sessions if self.changes_focus() => {
                                 this.child(self.render_detail(window, cx))

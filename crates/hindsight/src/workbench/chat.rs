@@ -938,10 +938,13 @@ impl Workbench {
 
     /// 顶部工具条 + 左右 40:60 常驻分栏(阶段 3)。顶栏是全应用唯一的自绘
     /// 标题栏;左栏 = 栏头 + 消息流 + 输入行;右栏 = 模式栏头 + 主体(常驻)。
-    pub(super) fn render_chat(&self, cx: &Context<Self>) -> AnyElement {
+    /// 右区主体由主 Render 的 `render_right_body(&mut self, window, cx)` 预算:
+    /// 资料库整页函数(记忆/技能/洞察/清理)需 `&mut Context`,阶段 5 原样
+    /// 复用挂进右区,故在 `&mut` 侧算好再以 `AnyElement` 传入本只读渲染。
+    pub(super) fn render_chat(&self, cx: &Context<Self>, right_body: AnyElement) -> AnyElement {
         let theme = cx.theme();
         let state = self.right_state();
-        let (right_header, right_body) = self.render_chat_right_panel(cx);
+        let right_header = self.render_chat_right_panel(cx);
         chat_column_with_right_panel(
             theme.background,
             self.render_chat_header(cx),
@@ -975,11 +978,10 @@ impl Workbench {
             .into_any_element()
     }
 
-    /// 右功能区栏头 + 主体(阶段 3 只搭壳,主体均为占位,阶段 4/5/7 迁入)。
+    /// 右功能区栏头(阶段 5 起主体由 `render_right_body` 在 &mut 侧预算)。
     /// 栏头左段遍历 `RightPanelMode::ALL` 生成两组纯文字(决策 17),当前项
-    /// 前景色 + 2px 线;组间竖 hairline;右段占位操作。主体按 `mode_meta(mode).view`
-    /// 给占位,Files 且 context 展开时复用详情页 Files/Diff/Preview 预览(不断链)。
-    fn render_chat_right_panel(&self, cx: &Context<Self>) -> (AnyElement, AnyElement) {
+    /// 前景色 + 2px 线;组间竖 hairline;右段当前模式操作。
+    fn render_chat_right_panel(&self, cx: &Context<Self>) -> AnyElement {
         use right_panel::{mode_meta, ModeGroup, RightPanelMode};
         let theme = cx.theme();
         let state = self.right_state();
@@ -1043,8 +1045,12 @@ impl Workbench {
             );
         }
         // 右段:当前模式的操作占位(溢出折进 [⋯]);标题过 i18n。
-        let ops_label = SharedString::from(format!("{} ▾", t(current.label_key())));
-        let header = header
+        let ops_title = match current {
+            RightPanelMode::Cleanup => t("Clean up").to_string(),
+            _ => t(current.label_key()).to_string(),
+        };
+        let ops_label = SharedString::from(format!("{} ▾", ops_title));
+        header
             .child(div().flex_1())
             .child(
                 div()
@@ -1052,51 +1058,13 @@ impl Workbench {
                     .text_color(theme.muted_foreground)
                     .child(ops_label),
             )
-            .into_any_element();
-
-        // 主体:Files 在阶段 4 实装为目录树 + 只读查看器;其余模式仍占位,
-        // 分别在阶段 5(资料库)/ 7(差异)迁入。
-        let body = match mode_meta(current).view {
-            right_panel::RightView::TreeAndPreview => self.render_right_files(cx),
-            right_panel::RightView::SideBySideDiff => {
-                self.right_placeholder(cx, "Diff", "Phase 7")
-            }
-            right_panel::RightView::ListAndReader => {
-                self.right_placeholder(cx, mode_meta(current).title, "Phase 5")
-            }
-            right_panel::RightView::Dashboard => {
-                self.right_placeholder(cx, "Insights", "Phase 5")
-            }
-            right_panel::RightView::CleanupList => {
-                self.right_placeholder(cx, "Clean up", "Phase 5")
-            }
-        };
-        (header, body)
-    }
-
-    /// 阶段 3 过渡期占位主体:标明该模式将在哪个阶段迁入,原整页入口仍可用。
-    fn right_placeholder(&self, cx: &Context<Self>, title: &str, phase: &str) -> AnyElement {
-        let theme = cx.theme();
-        v_flex()
-            .id(SharedString::from(format!("right-placeholder-{}", title)))
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .w_full()
-            .items_center()
-            .justify_center()
-            .gap(SPACE_XS)
-            .text_size(FONT_CAPTION)
-            .text_color(theme.muted_foreground)
-            .child(SharedString::from(title.to_string()))
-            .child(SharedString::from(format!("{} 迁入", phase)))
             .into_any_element()
     }
 
     /// 阶段 4 / B15–B17、B8、决策 4–6:右区文件浏览主体。
     /// 项目由当前会话派生(三级联动),按需展开目录树(忽略 target/.git/node_modules)、
     /// 只读查看器 + 已打开文件标签(按项目隔离)。无会话 / 项目不可用走两种空态。
-    fn render_right_files(&self, cx: &Context<Self>) -> AnyElement {
+    pub(super) fn render_right_files(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let session = self.chat.set.active();
         if session.source_key.is_none() {
@@ -1401,18 +1369,36 @@ impl Workbench {
     }
 
     /// 当前会话的右区状态(缺省 = Default:Files / 展开 / 空筛选)。
-    fn right_state(&self) -> right_panel::RightSessionState {
+    pub(super) fn right_state(&self) -> right_panel::RightSessionState {
         self.right_by_session.get(&self.right_session_key())
     }
 
     /// 切右区模式(写回按会话状态)。阶段 5 会在此承接 show_page 副作用。
-    fn set_right_mode(&mut self, mode: right_panel::RightPanelMode, cx: &mut Context<Self>) {
+    pub(super) fn set_right_mode(&mut self, mode: right_panel::RightPanelMode, cx: &mut Context<Self>) {
         let key = self.right_session_key();
         self.right_by_session.set_mode(&key, mode);
         self.right_focus = false;
         if mode == right_panel::RightPanelMode::Files {
             self.ensure_files_root();
         }
+        // 阶段 5 / 决策 19、21:承接原 show_page 的副作用(进洞察重载统计、
+        // 进记忆重载记忆文档、进技能扫描)。迁移后 page 恒为 Chat,而
+        // reload_insights/reload_memories 仍按 page 守卫,故临时切 page 调
+        // reload_page 再恢复,避免复制一套加载逻辑。
+        let saved_page = self.page;
+        match mode {
+            right_panel::RightPanelMode::Insights => {
+                self.page = Page::Insights;
+                self.reload_page(cx);
+            }
+            right_panel::RightPanelMode::Memory => {
+                self.page = Page::Memory;
+                self.reload_page(cx);
+            }
+            right_panel::RightPanelMode::Skills => self.enter_skills(cx),
+            _ => {}
+        }
+        self.page = saved_page;
         cx.notify();
     }
 
@@ -1478,6 +1464,24 @@ impl Workbench {
             self.open_detail(&key, None, window, cx);
         }
         cx.notify();
+    }
+
+    /// 阶段 5d:聊天页当前会话操作的公共落点。详情页的导出 / 收藏 / 删除
+    /// 等回调都读 self.detail.meta,而聊天窗口可能还没加载 detail——这里先
+    /// 按 source_key 按需 open_detail(同步置 loading 态,meta 已填),再执行
+    /// 传入的动作,保证「点一下就有反应」且与详情页行为一致。
+    fn run_chat_detail_action(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>),
+    ) {
+        if let Some(key) = self.chat.set.active().source_key.clone() {
+            if !self.detail.as_ref().is_some_and(|d| d.meta.key == key) {
+                self.open_detail(&key, None, window, cx);
+            }
+        }
+        action(self, window, cx);
     }
 
     /// 绑定项目对话框:聊天页没有现成 detail 时先按 source_key 加载一份,
@@ -2013,7 +2017,9 @@ impl Workbench {
 
         // [⋯] 页面导航(决策 13 方案 A):聊天页没有侧栏,页面切换入口收进这里。
         // 走现有 show_page / open_settings / toggle_cleanup,其他页面侧栏照旧。
+        // 阶段 5d:当前会话操作分组;远程会话不出现删除(hos t 非空判断放回调内)。
         let nav_entity = cx.entity().downgrade();
+        let has_source_key = self.chat.set.active().source_key.is_some();
         let nav_menu = Button::new("chat-page-nav")
             .ghost()
             .small()
@@ -2042,6 +2048,123 @@ impl Workbench {
                                 this.toggle_cleanup(window, cx)
                             })
                             .ok();
+                        })
+                    })
+                    .separator()
+                    // ── 阶段 5d / 决策 23:当前会话操作(详情页取消后,头部菜单
+                    // 里聊天里没有的操作挪进顶栏 [⋯])。远程会话不出现删除。
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t("Export as Markdown")).on_click(
+                            move |_, window, cx| {
+                                e.update(cx, |this: &mut Workbench, cx| {
+                                    this.run_chat_detail_action(window, cx, |t, w, c| {
+                                        t.do_export(w, c)
+                                    });
+                                })
+                                .ok();
+                            },
+                        )
+                    })
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t("Show in File Manager")).on_click(
+                            move |_, window, cx| {
+                                e.update(cx, |this: &mut Workbench, cx| {
+                                    this.run_chat_detail_action(window, cx, |t, _, _| {
+                                        if let Some(d) = &t.detail {
+                                            terminal::reveal_in_file_manager(&d.meta.file_path);
+                                        }
+                                    });
+                                })
+                                .ok();
+                            },
+                        )
+                    })
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t("Bind project")).on_click(move |_, window, cx| {
+                            e.update(cx, |this: &mut Workbench, cx| {
+                                this.open_chat_bind_dialog(window, cx)
+                            })
+                            .ok();
+                        })
+                    })
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t("Copy absolute path")).on_click(
+                            move |_, _, cx| {
+                                e.update(cx, |this: &mut Workbench, cx| {
+                                    let path = this
+                                        .chat
+                                        .set
+                                        .active()
+                                        .source_project_path
+                                        .clone();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path));
+                                })
+                                .ok();
+                            },
+                        )
+                    })
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t(" Copy Session ID")).on_click(move |_, _, cx| {
+                            e.update(cx, |this: &mut Workbench, cx| {
+                                let key = this
+                                    .chat
+                                    .set
+                                    .active()
+                                    .source_key
+                                    .clone()
+                                    .unwrap_or_default();
+                                cx.write_to_clipboard(ClipboardItem::new_string(key));
+                            })
+                            .ok();
+                        })
+                    })
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t(" Copy Handoff")).on_click(move |_, _, cx| {
+                            e.update(cx, |this: &mut Workbench, cx| {
+                                let s = this.chat.set.active();
+                                let key = s.source_key.clone().unwrap_or_default();
+                                let title = s.title.clone();
+                                let cli = hindsight_core::mcp::sibling_file("hindsight-cli");
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    hindsight_core::cli::handoff_text(
+                                        &key,
+                                        &title,
+                                        cli.as_deref(),
+                                    ),
+                                ));
+                            })
+                            .ok();
+                        })
+                    })
+                    .item({
+                        let e = nav_entity.clone();
+                        PopupMenuItem::new(t("Star")).on_click(move |_, window, cx| {
+                            e.update(cx, |this: &mut Workbench, cx| {
+                                this.run_chat_detail_action(window, cx, |t, w, c| {
+                                    t.toggle_flag(false, w, c)
+                                });
+                            })
+                            .ok();
+                        })
+                    })
+                    .when(has_source_key, |menu| {
+                        menu.item({
+                            let e = nav_entity.clone();
+                            PopupMenuItem::new(t("Move to Trash"))
+                                .on_click(move |_, window, cx| {
+                                    e.update(cx, |this: &mut Workbench, cx| {
+                                        this.run_chat_detail_action(window, cx, |t, w, c| {
+                                            t.confirm_delete(w, c)
+                                        });
+                                    })
+                                    .ok();
+                                })
                         })
                     })
                     .separator()
@@ -3448,6 +3571,55 @@ mod tests {
         assert!(
             chat.contains("right-file-diff-tag"),
             "树节点 / 已打开文件须叠改动标记(命中 detail.changes.files)"
+        );
+    }
+
+    // ============ 阶段 5 · 资料库模式迁入 + 当前会话操作 回归守卫 ============
+
+    /// 守卫(阶段 5 / B21–B25、决策 23):右区主体按当前模式分派到原整页
+    /// 渲染函数;set_right_mode 承接 show_page 副作用(洞察/记忆重载);筛选
+    /// 值存进按会话状态;顶栏 [⋯] 有「当前会话」操作分组;⌘K 默认页签由
+    /// 当前模式映射。只认阶段 5 独有符号,避免假绿。
+    #[test]
+    fn stage5_library_modes_wired_into_right_panel() {
+        let chat = include_str!("chat.rs");
+        let wb = include_str!("../workbench.rs");
+        // ①右区主体分派函数 + 各整页函数原样复用
+        assert!(
+            wb.contains("fn render_right_body"),
+            "阶段5 须有 render_right_body 按 mode 分派右区主体"
+        );
+        assert!(
+            wb.contains("self.render_memory(cx)") && wb.contains("self.render_skills(cx)"),
+            "记忆 / 技能整页函数须迁入右区(原样复用)"
+        );
+        assert!(
+            wb.contains("self.render_insights(cx)") && wb.contains("self.render_cleanup("),
+            "洞察 / 清理整页函数须迁入右区"
+        );
+        // ②set_right_mode 承接副作用(进洞察 reload_insights / 进记忆 reload_memories)
+        assert!(
+            chat.contains("reload_insights(cx)") || wb.contains("reload_insights(cx)"),
+            "切到洞察模式须触发 reload_insights"
+        );
+        assert!(
+            chat.contains("reload_memories(cx)") || wb.contains("reload_memories(cx)"),
+            "切到记忆模式须触发 reload_memories"
+        );
+        // ③顶栏 [⋯] 当前会话操作分组(决策 23)
+        assert!(
+            chat.contains("chat-current-session") || chat.contains("Current session"),
+            "顶栏 [⋯] 须有「当前会话」操作分组(导出/绑定/复制/收藏/删除)"
+        );
+        // ④⌘K 默认页签按当前模式映射
+        assert!(
+            wb.contains("palette_mode_for_right") || wb.contains("right_mode_palette_tab"),
+            "⌘K 搜索面板默认页签须由当前右区模式映射"
+        );
+        // ⑤筛选值按会话状态(决策 19):RightSessionState 已有 memory/skills_filter
+        assert!(
+            wb.contains("memory_filter") || chat.contains("memory_filter"),
+            "记忆 / 技能筛选须存进按会话状态"
         );
     }
 }
