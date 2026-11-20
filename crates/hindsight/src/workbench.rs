@@ -14,6 +14,11 @@
 // FINISH: unreviewed and undocumented is unfinished; this build ends with the
 //   finish review, the verdict, and DESIGN.md
 // ============================================================================
+// 阶段 6 / B 方案 v2:删除整页与侧栏后,侧栏常量/行渲染、整页 nav、
+// cleanup / 详情等符号暂时不再被主 Render 引用。按实施文档阶段 9
+// 「删除不再使用的旧分支与死代码」统一清理;清理完成即删除本属性。
+// (与 right_panel.rs 阶段 3 数据层接线前的过渡做法一致。)
+#![allow(dead_code)]
 use crate::i18n::t;
 mod changes_view;
 mod chat;
@@ -3521,17 +3526,10 @@ enum Page {
 }
 
 impl Page {
-    /// 启动页:默认会话列表;仅当显式设 `HINDSIGHT_START_PAGE=chat` 时进聊天页。
-    /// 用于可复现的界面验证与想直接从聊天页启动的场景,不带变量行为不变。
+    /// 阶段 6 / 决策 15、20:启动直进单壳主界面(顶栏 + 左聊天 + 右功能区)。
+    /// 不再有「全部会话」启动页,不再读启动环境变量。
     fn initial() -> Self {
-        if std::env::var("HINDSIGHT_START_PAGE")
-            .map(|v| v.eq_ignore_ascii_case("chat"))
-            .unwrap_or(false)
-        {
-            Page::Chat
-        } else {
-            Page::Sessions
-        }
+        Page::Chat
     }
 }
 
@@ -12589,48 +12587,15 @@ impl Render for Workbench {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
-            // 整窗全页统一自绘(用户 2026-11-20):隐藏系统原生 caption 后,
-            // Chat 页由聊天工具栏兼任自绘标题栏(中间空白可拖拽 + 右端窗口
-            // 按钮,见 render_chat_header),合成 1 栏;其它页面没有那条工具栏,
-            // 挂一条全宽自绘 window_titlebar 提供拖拽/窗口控制。
-            .when(self.page != Page::Chat, |this| {
-                this.child(self.window_titlebar())
+            // 阶段 6 / 决策 15:全应用单壳。Chat 工具栏(f9cf600)已兼任整窗
+            // 自绘标题栏(中间拖拽 + 右端窗口按钮),故不再另挂 window_titlebar;
+            // 侧栏 / 底部图标条 / 会话列表 / 详情整页 / 整页分派全部删除,
+            // 主区恒为「顶栏 + 左聊天 + 右功能区」。右区主体(资料库整页函数
+            // 需 &mut Context)在 &mut 侧预算好,再交给只读 render_chat。
+            .child({
+                let right_body = self.render_right_body(window, cx);
+                self.render_chat(cx, right_body)
             })
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    // 改动面板的专注模式:侧栏与会话列都收起,详情占满窗口(并排对比要宽度)。
-                    // B 方案决策 13(方案 A):Chat 页也不挂常驻侧栏,页面导航收进顶栏
-                    // `[⋯]`,横向宽度让给聊天区与右功能区;其他页面侧栏照旧。
-                    .when(!self.changes_focus() && self.page != Page::Chat, |row| {
-                        row.child(self.render_sidebar(window, cx))
-                    })
-                    // Insights / Memory 是整页目的地:替换中栏+右栏,侧栏导航保持在场
-                    .map(|this| {
-                        if self.cleanup.open {
-                            return this.child(self.render_cleanup(window, cx));
-                        }
-                        match self.page {
-                            Page::Memory => this.child(self.render_memory(cx)),
-                            Page::Skills => this.child(self.render_skills(cx)),
-                            Page::Insights => this.child(self.render_insights(cx)),
-                            Page::Chat => {
-                                // 阶段 5:右区主体(资料库整页函数需 &mut Context)
-                                // 在 &mut 侧预算好,再交给只读的 render_chat 挂进常驻右栏。
-                                let right_body = self.render_right_body(window, cx);
-                                this.child(self.render_chat(cx, right_body))
-                            }
-                            Page::Sessions if self.changes_focus() => {
-                                this.child(self.render_detail(window, cx))
-                            }
-                            Page::Sessions => this
-                                .child(self.render_session_list(cx))
-                                .child(self.render_detail(window, cx)),
-                        }
-                    }),
-            )
             .child(self.render_image_zoom(window, cx))
             .children(overlay_layers(window, cx))
     }

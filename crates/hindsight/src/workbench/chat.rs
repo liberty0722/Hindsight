@@ -2028,24 +2028,17 @@ impl Workbench {
             .tooltip(t("Navigate"))
             .dropdown_menu(move |menu, _, _| {
                 let mut m = menu.min_w(zpx(200.));
-                let nav = |page: Page| {
-                    let e = nav_entity.clone();
-                    PopupMenuItem::new(Self::page_label(page)).on_click(move |_, _, cx| {
-                        e.update(cx, |this: &mut Workbench, cx| this.show_page(page, cx))
-                            .ok();
-                    })
-                };
+                // 阶段 6:整页导航项已退场——功能页都是右区模式,
+                // 切会话只走顶栏面包屑,不再跳整页。
                 m = m
-                    .item(nav(Page::Sessions))
-                    .item(nav(Page::Memory))
-                    .item(nav(Page::Skills))
-                    .item(nav(Page::Insights))
-                    .separator()
                     .item({
                         let e = nav_entity.clone();
-                        PopupMenuItem::new(t("Clean Up Sessions")).on_click(move |_, window, cx| {
+                        PopupMenuItem::new(t("Clean Up Sessions")).on_click(move |_, _, cx| {
                             e.update(cx, |this: &mut Workbench, cx| {
-                                this.toggle_cleanup(window, cx)
+                                this.set_right_mode(
+                                    right_panel::RightPanelMode::Cleanup,
+                                    cx,
+                                )
                             })
                             .ok();
                         })
@@ -2280,17 +2273,6 @@ impl Workbench {
                 })
             })
             .child(icon(icon_path).with_size(zpx(13.)))
-    }
-
-    /// 页面导航菜单里每个页面的显示名。
-    fn page_label(page: Page) -> &'static str {
-        match page {
-            Page::Sessions => t("Sessions"),
-            Page::Memory => t("Memory"),
-            Page::Skills => t("Skills"),
-            Page::Insights => t("Insights"),
-            Page::Chat => t("Chat"),
-        }
     }
 
     fn render_chat_messages(&self, cx: &Context<Self>) -> AnyElement {
@@ -3215,30 +3197,30 @@ mod tests {
 
     // ============ 阶段 2a · 单横条顶栏 + Chat 页去侧栏 回归守卫 ============
 
-    /// 守卫(决策 13 方案 A / B4):Chat 页不挂常驻侧栏,其他页面与专注模式照旧;
-    /// 顶栏是单横条(不再有第二行多会话标签)。这些是源码级契约,能抓到
-    /// 「侧栏被挂回 Chat 页」或「render_chat_tabs 第二行又回来」的回归。
+    /// 守卫(阶段 6 / B4、决策 15):全应用单壳——主 Render 不再挂 224px
+    /// 侧栏 / 底部图标条 / 会话列表 / 详情整页,也不再按 Page 分派整页;
+    /// 顶栏仍是单横条(不再有第二行多会话标签)。返工 2a:页面导航已从
+    /// [⋯] 退场(功能页都是右区模式),故删掉原整页导航项断言。
     #[test]
     fn chat_page_has_no_sidebar_and_single_row_top_bar() {
         let wb = include_str!("../workbench.rs");
         let chat = include_str!("chat.rs");
-        // 主 Render:侧栏挂法必须带 page != Page::Chat 条件
+        // 阶段 6:主 Render 不得再挂侧栏 / 整页
+        let sidebar_call = concat!("row.child(self.render_sidebar", "(window, cx)");
         assert!(
-            wb.contains("!self.changes_focus() && self.page != Page::Chat"),
-            "主 Render 必须仅在非 Chat 页挂侧栏(聊天页去 224px 侧栏)"
+            !wb.contains(sidebar_call),
+            "阶段6 主 Render 不得再挂 224px 侧栏"
         );
+        let list_call = concat!(".child(self.render_session_list", "(cx)");
+        assert!(!wb.contains(list_call), "阶段6 主 Render 不得再挂会话列表整页");
         // 单横条:顶栏不得再调用第二行标签栏函数。目标串用 concat! 拆开拼接,
         // 避免守卫自身的字符串字面量让 include_str! 自指命中(否则恒 true)。
         let call = concat!("self.render_chat_tabs", "(cx)");
         assert!(!chat.contains(call), "单横条顶栏不能再挂第二行多会话标签栏");
         let def = concat!("fn render_chat", "_tabs");
         assert!(!chat.contains(def), "多会话标签栏函数应已退场");
-        // [⋯] 页面导航菜单存在,且覆盖四个整页 + 清理 + 设置
-        assert!(chat.contains("chat-page-nav"), "顶栏须有 [⋯] 页面导航按钮");
-        assert!(chat.contains("nav(Page::Sessions)"), "[⋯] 须含会话列表");
-        assert!(chat.contains("nav(Page::Memory)"), "[⋯] 须含记忆");
-        assert!(chat.contains("nav(Page::Skills)"), "[⋯] 须含技能");
-        assert!(chat.contains("nav(Page::Insights)"), "[⋯] 须含洞察");
+        // [⋯] 保留(当前会话操作 + 设置 + 清理模式入口),但页面导航已退场
+        assert!(chat.contains("chat-page-nav"), "顶栏须有 [⋯] 菜单按钮");
         assert!(chat.contains("open_settings(cx)"), "[⋯] 须含设置");
         // 阶段 2b 契约:面包屑分组树(懒加载)取代临时会话下拉
         assert!(chat.contains("chat-new-tab"), "顶栏须保留 + 新建会话");
@@ -3275,53 +3257,49 @@ mod tests {
         assert!(chat.contains(add_call), "顶栏 + 仍调用 add_session 新建会话");
     }
 
-    /// 守卫(设计图 1g 往返):从聊天页经 [⋯] 进记忆页再回聊天页,active 会话
-    /// 不能被切页重置。show_page 里只有「进入 Chat 时 sync_sidebar(空会话 agent)」
-    /// 与「非 Sessions 页清筛选」,不改 chat.set.active_id —— 用纯逻辑镜像 + 源码
-    /// 契约双保险,避免以后有人在 show_page 里加 this.chat.set.active_id = 0。
+    /// 守卫(阶段 6 返工 2a):整页切换已取消,改为「切右区模式往返」——
+    /// 文件 → 记忆 → 文件来回切,active 会话与当前 agent 都不能被重置。
+    /// 纯逻辑镜像 + 源码契约双保险,避免以后有人在 set_right_mode 里加
+    /// `this.chat.set.active_id = 0` 或重建会话集。
     #[test]
-    fn page_round_trip_keeps_active_chat_session() {
-        // 纯逻辑镜像:切页只动 page/筛选,不动 chat active id
+    fn mode_round_trip_keeps_active_chat_session() {
         #[derive(Clone, Copy, PartialEq, Debug)]
-        enum Page {
-            Chat,
+        enum Mode {
+            Files,
             Memory,
         }
         struct App {
-            page: Page,
+            mode: Mode,
             active_id: u64,
-            selected_agent: Option<u8>,
+            agent: Option<u8>,
         }
         impl App {
-            fn show_page(&mut self, next: Page) {
-                self.page = next;
-                if next != Page::Chat {
-                    // 非 Chat 页清掉侧栏筛选(对应 production 的 selected_agent = None)
-                    self.selected_agent = None;
-                }
-                // 注意:不碰 active_id
+            fn set_right_mode(&mut self, next: Mode) {
+                self.mode = next;
+                // 注意:不碰 active_id / agent
             }
         }
         let mut app = App {
-            page: Page::Chat,
+            mode: Mode::Files,
             active_id: 7,
-            selected_agent: Some(2),
+            agent: Some(2),
         };
-        app.show_page(Page::Memory);
-        assert_eq!(app.page, Page::Memory);
-        assert_eq!(app.active_id, 7, "进记忆页不应重置 active 会话");
-        app.show_page(Page::Chat);
-        assert_eq!(app.page, Page::Chat);
-        assert_eq!(app.active_id, 7, "回聊天页应保留原 active 会话");
+        app.set_right_mode(Mode::Memory);
+        assert_eq!(app.mode, Mode::Memory);
+        assert_eq!(app.active_id, 7, "切记忆模式不应重置 active 会话");
+        assert_eq!(app.agent, Some(2), "切记忆模式不应清 agent");
+        app.set_right_mode(Mode::Files);
+        assert_eq!(app.mode, Mode::Files);
+        assert_eq!(app.active_id, 7, "切回文件模式应保留 active 会话");
 
-        // 源码契约:show_page 内不得写 chat.set.active_id = ... 或重建会话集
-        let wb = include_str!("../workbench.rs");
-        let start = wb.find("fn show_page(&mut self, page: Page").unwrap();
-        let end = wb[start..].find("\n    fn ").unwrap_or(1200) + start;
-        let body = &wb[start..end];
+        // 源码契约:set_right_mode 内不得写 active_id / 重建会话集
+        let chat = include_str!("chat.rs");
+        let start = chat.find("fn set_right_mode(").unwrap();
+        let end = chat[start..].find("\n    fn ").unwrap_or(1600) + start;
+        let body = &chat[start..end];
         assert!(
             !body.contains("active_id =") && !body.contains("SessionSet::new"),
-            "show_page 不得重置 chat.set.active_id 或重建会话集(切页往返须保住当前会话)"
+            "set_right_mode 不得重置 chat.set.active_id 或重建会话集(切模式往返须保住当前会话)"
         );
     }
 
@@ -3400,15 +3378,12 @@ mod tests {
             main.contains("app_owns_titlebar_drag: true"),
             "自绘标题栏须自管窗口拖拽(app 自绘)"
         );
-        // ②非 Chat 页:root 顶部挂全宽自绘 TitleBar;Chat 页不挂(由工具栏兼任)
+        // ②阶段 6 单壳:Chat 工具栏是全应用唯一的自绘栏,root 不再按 page
+        // 挂独立的全宽 window_titlebar(那会与工具栏叠成双栏)。
+        let titlebar_call = concat!("child(self.window_titlebar", "())");
         assert!(
-            wb.contains("child(self.window_titlebar())"),
-            "主窗 root 顶部须挂全宽自绘 window_titlebar(非 Chat 页)"
-        );
-        let titlebar_cond = concat!("self.page != Page::", "Chat");
-        assert!(
-            wb.contains(titlebar_cond),
-            "root 的独立自绘栏须仅在非 Chat 页挂(Chat 页让工具栏兼任,合成 1 栏)"
+            !wb.contains(titlebar_call),
+            "阶段6 主 Render 不得再挂独立 window_titlebar(工具栏已兼任,合成 1 栏)"
         );
         assert!(
             !wb.contains(".child(TitleBar::new().h(WINDOW_TITLEBAR_HEIGHT)"),
@@ -3620,6 +3595,54 @@ mod tests {
         assert!(
             wb.contains("memory_filter") || chat.contains("memory_filter"),
             "记忆 / 技能筛选须存进按会话状态"
+        );
+    }
+
+    // ============ 阶段 6 · 删除整页与侧栏、启动直进主界面 回归守卫 ============
+
+    /// 守卫(阶段 6 / B3、B4、决策 15、16、18、20):全应用单壳——主 Render
+    /// 只渲染顶栏 + 左聊天 + 右功能区,不再挂侧栏 / 底部图标条 / 会话列表
+    /// 与详情整页;冷启动直进主界面(Page::initial 恒 Chat,不再读环境变量);
+    /// 顶栏 [⋯] 去掉页面导航,保留当前会话操作分组。
+    #[test]
+    fn stage6_single_shell_no_sidebar_no_page_dispatch() {
+        let wb = include_str!("../workbench.rs");
+        let chat = include_str!("chat.rs");
+        // ①主 Render 不再出现整页外壳的渲染调用
+        assert!(
+            !wb.contains("row.child(self.render_sidebar(window, cx))"),
+            "阶段6 主 Render 不得再挂 224px 侧栏"
+        );
+        assert!(
+            !wb.contains(".child(self.render_session_list(cx))"),
+            "阶段6 主 Render 不得再挂会话列表整页"
+        );
+        assert!(
+            !wb.contains(".child(self.render_detail(window, cx))"),
+            "阶段6 主 Render 不得再挂会话详情整页"
+        );
+        // ②启动直进主界面:不再读启动环境变量,initial 恒 Chat
+        let env_var = concat!("HINDSIGHT_START", "_PAGE");
+        assert!(
+            !wb.contains(env_var),
+            "阶段6 冷启动直进主界面,不再读启动环境变量"
+        );
+        let start = wb.find("fn initial() -> Self").unwrap();
+        let body = &wb[start..start + 160];
+        assert!(
+            body.contains("Page::Chat") && !body.contains("Page::Sessions"),
+            "Page::initial() 须直接返回 Chat(无 Sessions 分支)"
+        );
+        // ③顶栏 [⋯] 不再有页面导航
+        let nav_page = concat!("nav(Page", "::");
+        assert!(
+            !chat.contains(nav_page),
+            "阶段6 [⋯] 须去掉页面导航(改由右区模式切换)"
+        );
+        // ④主 Render 恒挂 render_chat(单壳),不再按 page 分派整页
+        assert!(
+            wb.contains("let right_body = self.render_right_body(window, cx)"),
+            "主 Render 须预算右区主体并交给 render_chat(单壳)"
         );
     }
 }
