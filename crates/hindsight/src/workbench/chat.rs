@@ -119,9 +119,7 @@ pub(super) struct ChatState {
     pub(super) inputs: ChatInputs,
     /// 所有会话(id/title/messages/agent/model/draft/sending/generation/error)
     pub(super) set: SessionSet,
-    /// 与 set.sessions 同序的滚动条(GPUI 运行时,不可序列化)
-    scrolls: Vec<ScrollHandle>,
-    /// 阶段 1(消息流虚拟化):与 set.sessions / scrolls 同序的虚拟化列表状态。
+    /// 阶段 2(消息流虚拟化):与 set.sessions 同序的虚拟化列表状态。
     /// gpui::list 只测可见行、只绘可见气泡,长会话不再每帧全量重建。
     /// ListState 内部 Rc<RefCell>,clone 给列表元素共享;每会话独立保证切会话
     /// 不复用彼此的滚动态/测量缓存。
@@ -210,11 +208,7 @@ impl ChatState {
         // 恢复会话集合并修正不变量(防 sending 残留卡死、active/越界脏数据)
         let mut set = load_set().unwrap_or_else(|| SessionSet::new(agent, default_ix));
         set.sanitize(models.len());
-        // 平行滚动条数组必须与恢复后的会话数严格等长
-        let scrolls = (0..set.sessions.len())
-            .map(|_| ScrollHandle::new())
-            .collect();
-        // 虚拟化列表:与 scrolls 平行,每会话一个;初值 item_count = 该会话消息数,
+        // 虚拟化列表:与会话同序,每会话一个;初值 item_count = 该会话消息数,
         // 运行期由 render_chat_messages 对账 splice 保持同步(阶段 2)。
         let lists = set
             .sessions
@@ -230,7 +224,6 @@ impl ChatState {
         Self {
             inputs,
             set,
-            scrolls,
             lists,
             models,
             discovered,
@@ -291,14 +284,7 @@ impl ChatState {
         &self.models[ix.min(self.models.len() - 1)]
     }
 
-    fn active_scroll(&self) -> &ScrollHandle {
-        let i = self.set.active_index();
-        &self.scrolls[i.min(self.scrolls.len() - 1)]
-    }
-
-    /// 阶段 1:取当前会话的虚拟化列表状态(与 active_scroll 同款索引钳制)。
-    /// 阶段 2 接进 render_chat_messages 后移除此 allow。
-    #[allow(dead_code)]
+    /// 阶段 2:取当前会话的虚拟化列表状态(按 active_index 索引钳制)。
     fn active_list(&self) -> &gpui::ListState {
         let i = self.set.active_index();
         &self.lists[i.min(self.lists.len() - 1)]
@@ -359,7 +345,6 @@ impl ChatState {
         }
         self.connection_error = None;
         self.set.add();
-        self.scrolls.push(ScrollHandle::new());
         self.lists.push(gpui::ListState::new(
             0,
             gpui::ListAlignment::Bottom,
@@ -397,7 +382,6 @@ impl ChatState {
         active.source_project_name = project_name;
         active.source_host = host;
         if is_new {
-            self.scrolls.push(ScrollHandle::new());
             // item_count 先给 0,阶段 2 的渲染对账会按该派生会话的真实
             // 消息数 splice 对齐(避免这里重复算 transcript 长度)。
             self.lists.push(gpui::ListState::new(
@@ -1054,15 +1038,15 @@ impl Workbench {
         bar.into_any_element()
     }
 
-    /// 阶段 8:点节点滚到目标轮。消息流是 `track_scroll` 的 div(无 ListState),
-    /// 按 message_index 粗估一个像素偏移经 ScrollHandle::set_offset 定位;
-    /// 气泡高度不固定,文档允许「失败退化为跳最近一轮」,故用固定步距估算。
-    /// 浮层开合、点节点都不改消息容器 id(`chat-messages-{session_id}`)。
+    /// 阶段 8 + 阶段 2(虚拟化):点节点滚到目标轮。消息流已是 gpui::list,
+    /// 直接按消息下标 `scroll_to(ListOffset)` 定位,不再用固定 88px 步距估算
+    /// 像素偏移(气泡高度可变,估算本就跳不准)。浮层开合、点节点都不改
+    /// 消息容器 id(`chat-messages-{session_id}`)。
     fn node_scroll_to_message(&mut self, message_index: usize, cx: &mut Context<Self>) {
-        let y = -((message_index as f32) * 88.0);
-        self.chat
-            .active_scroll()
-            .set_offset(gpui::point(px(0.), px(y)));
+        self.chat.active_list().scroll_to(gpui::ListOffset {
+            item_ix: message_index,
+            offset_in_item: px(0.),
+        });
         cx.notify();
     }
 
@@ -2399,18 +2383,15 @@ impl Workbench {
     fn render_chat_messages(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let session = self.chat.set.active();
-        let scroll = self.chat.active_scroll();
         let layout_key = chat_layout_key(
             theme.mode.is_dark(),
             crate::ui_zoom::percent(),
             f32::from(self.viewport_width),
         );
-        // 外层定高(flex_1 + min_h_0 + w_full),内层滚动容器才能拿到确定高度,
-        // 否则 overflow_y_scroll 会把底部输入行挤出视口。id 带 session_id:
-        // 每个会话独立 element state,切换页签不复用上一会话的滚动 offset/bounds
-        // (历史派生会话消息超长、offset 大,全局 id 复用会把 header 顶掉,
-        // 2026-11-19 录屏)。layout_key 让宽度/主题/缩放变化时重新解析,避免
-        // TextView 复用旧行高造成叠显。
+        // 阶段 2(消息流虚拟化):滚动体系从 ScrollHandle 切到 ListState 自带。
+        // 外层仍是定高 flex(flex_1 + min_h_0 + w_full),id 带 session_id +
+        // layout_key:每会话独立 element state,切页签不复用上一会话的滚动态;
+        // 宽度/主题/缩放变化换 id 让列表重新测量,避免 TextView 复用旧行高叠显。
         let mut col = v_flex()
             .id(SharedString::from(format!(
                 "chat-messages-{}-{layout_key}",
@@ -2420,13 +2401,9 @@ impl Workbench {
             .min_h_0()
             .min_w_0()
             .w_full()
-            // 这里不加不透明 bg:滚动区是 header 的兄弟且后绘制,加 bg 后一旦
-            // bounds 与 header 重叠会把整条工具条/标签栏盖没。gpui 会用
-            // content_mask 把滚动内容裁剪在自身 bounds 内,无需 relative。
-            .p(SPACE_LG)
-            .gap(SPACE_MD)
-            .overflow_y_scroll()
-            .track_scroll(scroll);
+            // 不加不透明 bg:滚动区是 header 的兄弟且后绘制,加 bg 一旦 bounds
+            // 与 header 重叠会盖没工具条;list 用 content_mask 裁剪自身内容。
+            .p(SPACE_LG);
 
         if session.messages.is_empty() {
             col = col.child(
@@ -2448,21 +2425,63 @@ impl Workbench {
                     ),
             );
         } else {
-            let (host, project_path) = (&session.source_host, &session.source_project_path);
-            for (i, m) in session.messages.iter().enumerate() {
-                col = col.child(self.chat_bubble(
-                    session.id,
-                    i,
-                    m,
-                    host,
-                    project_path,
-                    &layout_key,
-                    cx,
-                ));
+            let list = self.chat.active_list().clone();
+            // 渲染对账:只增量 splice 尾部,保留已测行高与滚动锚点。
+            // 整段 splice(0..old,new)会把落在段内的滚动锚点归零、每来一个
+            // 流式片段都跳一次;追加/清空都只动尾部,follow-tail 自然滚到底。
+            let old = list.item_count();
+            let new = session.messages.len();
+            if new > old {
+                list.splice(old..old, new - old);
+            } else if old > new {
+                list.splice(new..old, 0);
             }
+            // 闭包只拿到 ix:其余按 session_id 定位会话(切会话后容器 id 换、
+            // 闭包随子树重建并捕获新的 session_id,不依赖 active() 的时序)。
+            let entity = cx.entity().downgrade();
+            let session_id = session.id;
+            let host = session.source_host.clone();
+            let project_path = session.source_project_path.clone();
+            let lk = layout_key.clone();
+            let msg_list = gpui::list(list.clone(), move |ix, _window, cx| {
+                let Some(e) = entity.upgrade() else {
+                    return div().into_any_element();
+                };
+                e.update(cx, |this, cx| {
+                    let Some(si) = this.chat.set.index_of(session_id) else {
+                        return div().into_any_element();
+                    };
+                    let Some(m) = this.chat.set.sessions[si].messages.get(ix) else {
+                        return div().into_any_element();
+                    };
+                    // 每行自带底部间距(list item 之间默认无 gap),复刻原
+                    // v_flex().gap(SPACE_MD) 的观感。
+                    div()
+                        .w_full()
+                        .pb(SPACE_MD)
+                        .child(this.chat_bubble(
+                            session_id, ix, m, &host, &project_path, &lk, cx,
+                        ))
+                        .into_any_element()
+                })
+            })
+            .size_full();
+            // 与详情页 render_detail 同款:外层 flex 容器定高,list 用 size_full
+            // 撑满,滚动条挂外层(ListState 自带体系)。relative 让滚动条叠在
+            // 列表右侧而不挤占内容宽度。
+            col = col.child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .relative()
+                    .child(msg_list)
+                    .vertical_scrollbar(&list),
+            );
             if session.sending {
                 col = col.child(
                     h_flex()
+                        .flex_shrink_0()
                         .gap(SPACE_SM)
                         .items_center()
                         .text_size(FONT_LABEL)
@@ -2475,6 +2494,7 @@ impl Workbench {
         if let Some(err) = &session.error {
             col = col.child(
                 div()
+                    .flex_shrink_0()
                     .w_full()
                     .px(SPACE_MD)
                     .py(SPACE_SM)
@@ -2485,7 +2505,7 @@ impl Workbench {
                     .child(err.clone()),
             );
         }
-        col.vertical_scrollbar(scroll).into_any_element()
+        col.into_any_element()
     }
 
     /// 聊天正文 / 工具输出里点文件链接的统一落点。优先在应用内打开右侧项目
@@ -3975,7 +3995,7 @@ mod tests {
         );
     }
 
-    /// 阶段 1(消息流虚拟化):每会话的虚拟化 ListState 必须与 scrolls 平行,
+    /// 阶段 1(消息流虚拟化):每会话的虚拟化 ListState 与会话同序,
     /// 且用 ListAlignment::Bottom(聊天日志底部对齐 + follow-tail)。守卫锁死
     /// 字段与三处同步点(构造 / add_session / 派生),漏一处就会错位复用滚动态。
     #[test]
@@ -3983,7 +4003,7 @@ mod tests {
         let chat = include_str!("chat.rs");
         assert!(
             chat.contains("lists: Vec<gpui::ListState>"),
-            "ChatState 须有与 scrolls 平行的 lists 字段(每会话一个虚拟化列表)"
+            "ChatState 须有与会话同序的 lists 字段(每会话一个虚拟化列表)"
         );
         assert!(
             chat.contains("gpui::ListAlignment::Bottom"),
@@ -4004,6 +4024,42 @@ mod tests {
         assert!(
             chat.contains("fn active_list("),
             "须提供 active_list() 取当前会话的 ListState"
+        );
+    }
+
+    /// 阶段 2(消息流虚拟化):长会话不再每帧全量重建所有气泡。守卫锁死
+    /// render_chat_messages 改用 gpui::list(只测/绘可见行)+ 每帧按消息数
+    /// 对账 splice + 节点定位改走 ListState::scroll_to(ListOffset)。
+    /// 这几条是「滚动体系从 ScrollHandle 切到 ListState」自洽的必要条件,
+    /// 漏一条就会退回全量渲染或滚动错位(历史反复踩的布局坑)。
+    #[test]
+    fn chat_messages_use_virtualized_list_with_count_reconcile() {
+        let chat = include_str!("chat.rs");
+        assert!(
+            chat.contains("gpui::list("),
+            "消息流须用 gpui::list 虚拟化(只渲染可见气泡)"
+        );
+        assert!(
+            chat.contains(".item_count()") && chat.contains(".splice("),
+            "渲染须按 item_count 对账消息数并 splice 对齐(流式/clear 不漏同步)"
+        );
+        let full_scan = concat!(
+            "for (i, m) in session.messages.iter().",
+            "enumerate()"
+        );
+        assert!(
+            !chat.contains(full_scan),
+            "不得再全量 for 循环构建所有气泡(虚拟化的对立面)"
+        );
+        assert!(
+            chat.contains("ListOffset {") && chat.contains(".scroll_to("),
+            "节点定位须按消息下标 scroll_to(ListOffset),不再估算像素 set_offset"
+        );
+        // 滚动条挂在 ListState 上(list 自带体系),不再用 ScrollHandle 那套
+        let old_scrollbar = concat!("col.vertical_scrollbar", "(scroll)");
+        assert!(
+            !chat.contains(old_scrollbar),
+            "消息容器不得再挂 ScrollHandle 滚动条(已切 ListState 体系)"
         );
     }
 }
