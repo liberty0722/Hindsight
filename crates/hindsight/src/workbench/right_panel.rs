@@ -63,6 +63,19 @@ impl RightPanelMode {
             Self::Cleanup => "Clean up",
         }
     }
+
+    /// 右栏头纯文字项的 i18n key(阶段 3 接线)。与 locales/zh-Hans.json
+    /// 中已有词条对齐,label() 保留作英文回退/文档用。
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Diff => "Diff",
+            Self::Memory => "Memory",
+            Self::Skills => "Skills",
+            Self::Insights => "Insights",
+            Self::Cleanup => "Clean up",
+        }
+    }
 }
 
 /// 栏头右段该摆哪组操作。资料库模式各有自己的筛选/操作。

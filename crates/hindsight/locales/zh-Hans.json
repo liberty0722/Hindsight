@@ -650,6 +650,8 @@
   "Changed and changed back: no net change": "改了又改回，无净改动",
   "Files": "文件",
   "Diff": "改动",
+  "File browser": "文件浏览",
+  "Clean up": "清理",
   "Preview": "预览",
   "Show project context": "显示项目上下文",
   "Hide project context": "隐藏项目上下文",

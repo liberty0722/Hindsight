@@ -3384,6 +3384,127 @@ mod detail_selection_tests {
             "输入行与消息区重叠(my={my} mh={mh} iy={iy})——长消息溢出顶掉底部"
         );
     }
+
+    /// 阶段 3 / B6、B14、决策 1:左右 40:60 常驻分栏无头几何回归。重建与生产
+    /// `chat_column_with_right_panel` 同构的两栏结构,两帧 draw 后用
+    /// `on_children_prepainted` 量左右栏的 (x,y,w,h):不重叠不塌缩、宽比 ≈1.5。
+    #[gpui::test]
+    fn stage3_two_columns_do_not_overlap_and_headers_align(cx: &mut TestAppContext) {
+        use std::sync::{Arc, Mutex};
+
+        use gpui::{div, relative, IntoElement, ParentElement as _, Styled as _};
+        use gpui_component::{h_flex, v_flex, ActiveTheme as _};
+
+        type Snap = Arc<Mutex<Vec<(f32, f32, f32, f32)>>>;
+        struct TwoColHost {
+            snap: Snap,
+        }
+        impl Render for TwoColHost {
+            fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let theme = cx.theme();
+                let bg = theme.background;
+                let header = div().w_full().h(gpui::px(40.)).bg(bg).into_any_element();
+                let messages = v_flex()
+                    .id("stage3-msgs")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .child(div().child("hello"))
+                    .into_any_element();
+                let input = div().w_full().h(gpui::px(32.)).into_any_element();
+                let rbody = v_flex()
+                    .id("stage3-rbody")
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .child(div().child("phase 3 placeholder"))
+                    .into_any_element();
+                let left = v_flex()
+                    .w(relative(0.4))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .bg(bg)
+                    .child(div().w_full().flex_shrink_0().child("left header"))
+                    .child(super::chat::chat_message_layer(messages))
+                    .child(div().w_full().flex_shrink_0().child(input));
+                let right = v_flex()
+                    .w(relative(0.6))
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .border_l_1()
+                    .child(div().w_full().flex_shrink_0().child("right header"))
+                    .child(rbody);
+                let snap = self.snap.clone();
+                let middle = h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .on_children_prepainted(move |bounds, _, _| {
+                        let v: Vec<(f32, f32, f32, f32)> = bounds
+                            .iter()
+                            .map(|b| {
+                                (
+                                    f32::from(b.origin.x),
+                                    f32::from(b.origin.y),
+                                    f32::from(b.size.width),
+                                    f32::from(b.size.height),
+                                )
+                            })
+                            .collect();
+                        *snap.lock().unwrap() = v;
+                    })
+                    .child(left)
+                    .child(right);
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .bg(bg)
+                    .child(div().w_full().flex_shrink_0().child(header))
+                    .child(middle)
+            }
+        }
+
+        cx.update(|cx| {
+            gpui_component::init(cx);
+            cx.set_reduce_motion(true);
+        });
+        let snap = Snap::default();
+        let (_root, cx) = cx.add_window_view(|_window, cx| {
+            let host = cx.new(|_| TwoColHost { snap: snap.clone() });
+            Root::new(host, _window, cx)
+        });
+        let cx: &mut VisualTestContext = cx;
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+        cx.update(|w, cx| {
+            let _ = w.draw(cx);
+        });
+        cx.run_until_parked();
+
+        let cols = snap.lock().unwrap();
+        assert_eq!(cols.len(), 2, "middle 应有左 / 右两个栏 child");
+        let (lx, _ly, lw, lh) = cols[0];
+        let (rx, _ry, rw, rh) = cols[1];
+        assert!(lw > 0. && rw > 0., "两栏宽度不得塌缩(lw={lw} rw={rw})");
+        assert!(lh > 100. && rh > 100., "两栏高度不得塌缩(lh={lh} rh={rh})");
+        assert!(rx >= lx + lw - 2.0, "右栏与左栏重叠(lx={lx} lw={lw} rx={rx})");
+        let ratio = rw / lw;
+        assert!(
+            (ratio - 1.5).abs() < 0.05,
+            "右/左宽比须 ≈1.5(60:40),实得 {ratio}"
+        );
+    }
 }
 
 /// 主区当前显示的页:会话列表 + 阅读面,或两个整页目的地(侧栏底部入口)。一个
@@ -3531,6 +3652,11 @@ pub struct Workbench {
     preferred_terminal: HashMap<AgentId, terminal::TerminalApp>,
     /// 项目上下文抽屉的展开态按会话 key 记忆(切换会话回来仍保持)
     context_open: HashMap<String, bool>,
+    /// 阶段 3 / 决策 19:右功能区按会话(source_key)记忆的状态(模式 / 收起 /
+    /// 记忆·技能筛选)。右区常驻,取代 chat_context_open 的显隐判定。
+    right_by_session: right_panel::RightStateBySession,
+    /// [聚焦 ⤢] 临时态:右区占满、左聊天暂隐;不进按会话状态(决策 19)。
+    right_focus: bool,
     /// 最近一次显式选择(不分 agent),per-agent 无记录时若仍在该会话的
     /// 可用列表内则用它——让"一直用 Ghostty"的人不用每家 agent 都选一遍
     last_terminal: Option<terminal::TerminalApp>,
@@ -4048,6 +4174,8 @@ impl Workbench {
             terminal_icons: HashMap::new(),
             preferred_terminal: HashMap::new(),
             context_open: HashMap::new(),
+            right_by_session: right_panel::RightStateBySession::new(),
+            right_focus: false,
             last_terminal: None,
             _subs: subs,
             index_lock,
@@ -12415,14 +12543,9 @@ impl Render for Workbench {
                             Page::Skills => this.child(self.render_skills(cx)),
                             Page::Insights => this.child(self.render_insights(cx)),
                             Page::Chat => {
-                                // 抽屉那套渲染函数要 &mut Context,先在这里算好再交给
-                                // 只需 &Context 的聊天页三明治(同一表达式里两次借用会撞)。
-                                let drawer = if self.chat_context_open() {
-                                    Some(self.render_context_drawer(cx))
-                                } else {
-                                    None
-                                };
-                                this.child(self.render_chat(cx, drawer))
+                                // 阶段 3:右功能区常驻,左聊天 + 右栏 40:60 由
+                                // render_chat 内的两栏布局生成,不再注入可选抽屉。
+                                this.child(self.render_chat(cx))
                             }
                             Page::Sessions if self.changes_focus() => {
                                 this.child(self.render_detail(window, cx))

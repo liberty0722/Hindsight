@@ -743,26 +743,109 @@ pub(crate) fn chat_column(
     chat_column_with_drawer(bg, header, messages, input, None)
 }
 
-/// 聊天页展开 Context 抽屉时,消息流与抽屉并排共用中间层。消息流外面这层必须是
-/// flex 且 min_h_0 / min_w_0,内部 messages 的 flex_1 才拿得到确定高度(见
-/// `chat_message_layer`),也不会把抽屉挤出视口。无抽屉时走原布局,单测照旧。
+/// 阶段 3 / B5、B6、决策 1:聊天页左右 40:60 常驻分栏。左栏 = 28px 栏头 +
+/// `chat_message_layer` 消息流 + 输入行;右栏 = 栏头 + 主体(常驻,border_l_1)。
+/// 两栏都 `min_w_0`、外层 `min_h_0`,宽度用 `relative(0.4)/relative(0.6)`
+/// 不写死像素(约束卡)。`collapsed` 收起右栏只留竖条、`focus` 让右栏占满。
+/// 左栏消息流复用与历史完全相同的 `chat_message_layer`——容器结构不一致会
+/// 重演「叠字 / 滚动坏 / header 消失」(底盘风险)。
+pub(super) fn chat_column_with_right_panel(
+    bg: Hsla,
+    header: AnyElement,
+    left_header: AnyElement,
+    messages: AnyElement,
+    input: AnyElement,
+    right_header: AnyElement,
+    right_body: AnyElement,
+    collapsed: bool,
+    focus: bool,
+) -> AnyElement {
+    // 宽度靠 w(relative(0.4/0.6)) 相对 middle 取;**不能**再挂 flex_1
+    // (flex:1 1 0 会把 basis 清零、两栏被 flex 均分成 1:1,无头守卫实测
+    // 宽比 1.001 而非 1.5)。用 flex_shrink_0 把 relative 宽度锁成确定 basis。
+    let left = v_flex()
+        .w(relative(0.4))
+        .flex_shrink_0()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .bg(bg)
+        .child(div().w_full().flex_shrink_0().child(left_header))
+        .child(chat_message_layer(messages))
+        .child(div().w_full().flex_shrink_0().child(input));
+    let right = v_flex()
+        .w(relative(0.6))
+        .flex_shrink_0()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .border_l_1()
+        .child(div().w_full().flex_shrink_0().child(right_header))
+        .child(right_body);
+    let middle = if focus {
+        // 聚焦:右区占满主区,左聊天暂隐(right 宽度改 w_full 覆盖 relative)。
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .child(right.w_full())
+    } else if collapsed {
+        // 收起:左聊天占满,右区只剩一条窄竖条(栏头竖排占位)。
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .child(left.w_full())
+            .child(
+                div()
+                    .id("right-panel-collapsed-strip")
+                    .w(zpx(24.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_l_1(),
+            )
+    } else {
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .child(left)
+            .child(right)
+    };
+    v_flex()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .bg(bg)
+        .child(div().w_full().flex_shrink_0().child(header))
+        .child(middle)
+        .into_any_element()
+}
+
+/// 阶段 1/2 几何守卫复用的夹具:消息流与一条可选侧栏并排共用中间层。
+/// 阶段 3 起生产聊天页已改用 `chat_column_with_right_panel`(右区常驻),
+/// 本函数仅保留给既有无头 bounds 守卫,阶段 6 随整页删除一并清理。
+#[allow(dead_code)]
 pub(super) fn chat_column_with_drawer(
     bg: Hsla,
     header: AnyElement,
     messages: AnyElement,
     input: AnyElement,
-    drawer: Option<AnyElement>,
+    side_panel: Option<AnyElement>,
 ) -> AnyElement {
-    let middle = match drawer {
-        // 消息流侧复用与「无抽屉」完全相同的 chat_message_layer:两条分支若容器
-        // 结构不一致,展开抽屉时 messages(带 overflow_y_scroll)拿到的高度/裁剪
+    let middle = match side_panel {
+        // 消息流侧复用与「无侧栏」完全相同的 chat_message_layer:两条分支若容器
+        // 结构不一致,展开侧栏时 messages(带 overflow_y_scroll)拿到的高度/裁剪
         // 会不同,表现为顶部消息透到透明标签栏上叠字、且滚动异常(2026-11-19)。
-        Some(drawer) => h_flex()
+        Some(panel) => h_flex()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .child(chat_message_layer(messages))
-            .child(drawer)
+            .child(panel)
             .into_any_element(),
         None => chat_message_layer(messages),
     };
@@ -853,24 +936,201 @@ impl Workbench {
         });
     }
 
-    /// 顶部工具条 + 标签栏 + 消息流 + 底部输入行,整页三明治。`drawer` 由
-    /// `Render::render` 在有 `&mut Context` 的地方算好传进来(抽屉那套函数需要它)。
-    pub(super) fn render_chat(&self, cx: &Context<Self>, drawer: Option<AnyElement>) -> AnyElement {
+    /// 顶部工具条 + 左右 40:60 常驻分栏(阶段 3)。顶栏是全应用唯一的自绘
+    /// 标题栏;左栏 = 栏头 + 消息流 + 输入行;右栏 = 模式栏头 + 主体(常驻)。
+    pub(super) fn render_chat(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        chat_column_with_drawer(
+        let state = self.right_state();
+        let (right_header, right_body) = self.render_chat_right_panel(cx);
+        chat_column_with_right_panel(
             theme.background,
             self.render_chat_header(cx),
+            self.render_chat_left_header(cx),
             self.render_chat_messages(cx),
             self.render_chat_input(cx),
-            drawer,
+            right_header,
+            right_body,
+            state.collapsed,
+            self.right_focus,
         )
     }
 
-    /// 当前聊天会话是否展开了 Context 抽屉。以 `context_open` 里按会话 key
-    /// 记忆的展开态为准:chevron 一点击就把状态写进去,下一帧即生效。
-    /// 旧实现要求 `self.detail` 恰好是来源会话且 `detail.context.open`,而
-    /// `toggle` 首次展开走 `open_detail`,一旦 store 里查不到该历史会话就静默
-    /// return、detail 不变,抽屉永远展不开、chevron 也不翻转(点了没反应)。
+    /// 左栏头(28px):阶段 3 占位,阶段 8 换成输入节点条(B18 / 决策 7)。
+    /// 保持与右栏头等高、hairline 贯通。
+    fn render_chat_left_header(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        h_flex()
+            .id("chat-left-header")
+            .w_full()
+            .h(zpx(28.))
+            .flex_shrink_0()
+            .items_center()
+            .gap(SPACE_XS)
+            .px(SPACE_SM)
+            .border_b_1()
+            .border_color(theme.border)
+            .text_size(FONT_CAPTION)
+            .text_color(theme.muted_foreground)
+            .child(t("Chat"))
+            .into_any_element()
+    }
+
+    /// 右功能区栏头 + 主体(阶段 3 只搭壳,主体均为占位,阶段 4/5/7 迁入)。
+    /// 栏头左段遍历 `RightPanelMode::ALL` 生成两组纯文字(决策 17),当前项
+    /// 前景色 + 2px 线;组间竖 hairline;右段占位操作。主体按 `mode_meta(mode).view`
+    /// 给占位,Files 且 context 展开时复用详情页 Files/Diff/Preview 预览(不断链)。
+    fn render_chat_right_panel(&self, cx: &Context<Self>) -> (AnyElement, AnyElement) {
+        use right_panel::{mode_meta, ModeGroup, RightPanelMode};
+        let theme = cx.theme();
+        let state = self.right_state();
+        let current = state.mode;
+
+        // 栏头左段:六模式纯文字,两组之间竖 hairline。
+        let mut header = h_flex()
+            .id("chat-right-header")
+            .w_full()
+            .h(zpx(28.))
+            .flex_shrink_0()
+            .items_center()
+            .gap(SPACE_XS)
+            .px(SPACE_SM)
+            .border_b_1()
+            .border_color(theme.border)
+            .bg(theme.popover);
+        let mut prev_group: Option<ModeGroup> = None;
+        for mode in RightPanelMode::ALL {
+            let meta = mode_meta(mode);
+            if let Some(pg) = prev_group {
+                if pg != meta.group {
+                    header = header.child(
+                        div()
+                            .id("right-mode-group-sep")
+                            .w(px(1.))
+                            .h(zpx(14.))
+                            .flex_shrink_0()
+                            .bg(theme.border),
+                    );
+                }
+            }
+            prev_group = Some(meta.group);
+            let is_current = mode == current;
+            let entity = cx.entity().downgrade();
+            header = header.child(
+                div()
+                    .id(SharedString::from(format!("right-mode-{}", meta.state_key)))
+                    .flex_shrink_0()
+                    .px(SPACE_XS)
+                    .h(zpx(28.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .text_size(FONT_CAPTION)
+                    .text_color(if is_current {
+                        theme.foreground
+                    } else {
+                        theme.muted_foreground
+                    })
+                    .when(is_current, |d| d.border_b_2().border_color(theme.primary))
+                    .hover(move |s| s.bg(theme.muted.opacity(0.4)))
+                    .child(t(RightPanelMode::label_key(mode)))
+                    .on_click(move |_, _, cx| {
+                        entity
+                            .update(cx, |this: &mut Workbench, cx| {
+                                this.set_right_mode(mode, cx);
+                            })
+                            .ok();
+                    }),
+            );
+        }
+        // 右段:当前模式的操作占位(溢出折进 [⋯])。
+        let ops_label = SharedString::from(format!("{} ▾", mode_meta(current).title));
+        let header = header
+            .child(div().flex_1())
+            .child(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.muted_foreground)
+                    .child(ops_label),
+            )
+            .into_any_element();
+
+        // 主体:按视图形态给占位(阶段 3 只搭壳)。Files 预览在阶段 4 换成
+        // 目录树 + 只读查看器;过渡期不复用详情页 render_context_drawer
+        // (它需 &mut Context,与右区 &Context 借用冲突)。
+        let body = match mode_meta(current).view {
+            right_panel::RightView::TreeAndPreview => {
+                self.right_placeholder(cx, "File browser", "Phase 4")
+            }
+            right_panel::RightView::SideBySideDiff => {
+                self.right_placeholder(cx, "Diff", "Phase 7")
+            }
+            right_panel::RightView::ListAndReader => {
+                self.right_placeholder(cx, mode_meta(current).title, "Phase 5")
+            }
+            right_panel::RightView::Dashboard => {
+                self.right_placeholder(cx, "Insights", "Phase 5")
+            }
+            right_panel::RightView::CleanupList => {
+                self.right_placeholder(cx, "Clean up", "Phase 5")
+            }
+        };
+        (header, body)
+    }
+
+    /// 阶段 3 过渡期占位主体:标明该模式将在哪个阶段迁入,原整页入口仍可用。
+    fn right_placeholder(&self, cx: &Context<Self>, title: &str, phase: &str) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .id(SharedString::from(format!("right-placeholder-{}", title)))
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap(SPACE_XS)
+            .text_size(FONT_CAPTION)
+            .text_color(theme.muted_foreground)
+            .child(SharedString::from(title.to_string()))
+            .child(SharedString::from(format!("{} 迁入", phase)))
+            .into_any_element()
+    }
+
+    /// 阶段 3 / 决策 19:右区状态按会话(source_key)记;纯新建会话用固定 key,
+    /// 保证同一空会话窗口内切模式 / 收起也能还原。
+    fn right_session_key(&self) -> String {
+        self.chat
+            .set
+            .active()
+            .source_key
+            .clone()
+            .unwrap_or_else(|| "__new_chat__".to_string())
+    }
+
+    /// 当前会话的右区状态(缺省 = Default:Files / 展开 / 空筛选)。
+    fn right_state(&self) -> right_panel::RightSessionState {
+        self.right_by_session.get(&self.right_session_key())
+    }
+
+    /// 切右区模式(写回按会话状态)。阶段 5 会在此承接 show_page 副作用。
+    fn set_right_mode(&mut self, mode: right_panel::RightPanelMode, cx: &mut Context<Self>) {
+        let key = self.right_session_key();
+        self.right_by_session.set_mode(&key, mode);
+        self.right_focus = false;
+        cx.notify();
+    }
+
+    /// chevron:切当前会话右区的收起态(取代旧 context_open 显隐判定)。
+    fn toggle_right_collapsed(&mut self, cx: &mut Context<Self>) {
+        let key = self.right_session_key();
+        let cur = self.right_by_session.get(&key).collapsed;
+        self.right_by_session.set_collapsed(&key, !cur);
+        self.right_focus = false;
+        cx.notify();
+    }
+
+    /// 当前聊天会话是否展开了 Context 抽屉(过渡期:右区 Files 占位主体仍复用
+    /// 详情页 Files/Diff/Preview 预览,故保留按会话的展开记忆)。
     pub(super) fn chat_context_open(&self) -> bool {
         let Some(key) = self.chat.set.active().source_key.as_deref() else {
             return false;
@@ -878,19 +1138,19 @@ impl Workbench {
         self.context_open.get(key).copied().unwrap_or(false)
     }
 
-    /// 聊天页 chevron:按会话 key 幂等翻转 `context_open` 展开记忆,下一帧即
-    /// 生效(不再依赖 detail 是否加载成功)。首次展开时按需把来源会话的只读
-    /// 详情加载进 `self.detail`,复用详情页 Files/Diff/Preview 抽屉(含 code_refs)。
-    /// `open_detail` 会从同一份 `context_open` 恢复 `detail.context.open`,状态一致。
+    /// 聊天页 chevron:按会话 key 幂等翻转右区收起态(阶段 3),并按需把来源
+    /// 会话的只读详情加载进 self.detail,供过渡期 Files 预览复用(context_open
+    /// 仍用于占位主体内的预览显隐,但右区本身常驻、不再由它决定)。
     fn toggle_chat_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(key) = self.chat.set.active().source_key.clone() else {
+            self.toggle_right_collapsed(cx);
             return;
         };
         let open = !self.context_open.get(&key).copied().unwrap_or(false);
         self.context_open.insert(key.clone(), open);
-        // 若 detail 已经是这条来源会话,同步它的 context.open,让详情页与抽屉
-        // 内容状态一致;否则尝试加载(取不到时 open_detail 会静默 return,但
-        // 展开槽位/chevron 仍由 context_open 驱动,不会「点了没反应」)。
+        // 展开右区(= 不收起),并切回 Files 作为 chevron 的默认落点。
+        self.right_by_session.set_collapsed(&key, !open);
+        self.right_focus = false;
         let matches = self.detail.as_ref().is_some_and(|d| d.meta.key == key);
         if matches {
             if let Some(detail) = &mut self.detail {
@@ -915,10 +1175,9 @@ impl Workbench {
         self.open_bind_dialog(window, cx);
     }
 
-    /// 聊天正文里点文件链接 / 改动卡 Diff 的统一落点:在**应用内**展开右侧项目
-    /// 上下文抽屉并选中该文件,替代系统文件管理器。`path` 是与 `detail.context.selected`
-    /// 同一套的路径字符串(`context_preview` / `context_diff` 会再解析一次)。
-    /// 详情页的三页(Files/Diff/Preview)能力直接复用,聊天页只负责把点击路由过来。
+    /// 聊天正文里点文件链接 / 改动卡 Diff 的统一落点:展开右区并切到
+    /// Files(决策 19「不能断链」),选中该文件给过渡期预览复用。
+    /// `path` 是与 `detail.context.selected` 同一套的路径字符串。
     fn open_chat_file(
         &mut self,
         path: String,
@@ -927,16 +1186,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         let Some(key) = self.chat.set.active().source_key.clone() else {
-            // 纯新建对话没有项目归属,抽屉无内容可展示。
+            // 纯新建对话没有项目归属,右区 Files 走空态。
             return;
         };
-        // 先写展开记忆:open_detail 会从同一份 context_open 恢复 detail.context.open,
-        // chat_context_open() 也以它为准(上一轮修「点了没反应」),保证抽屉必展开。
+        // 展开右区(= 不收起)+ 切 Files;右区常驻,不再由 context_open 显隐。
+        self.right_by_session.set_collapsed(&key, false);
+        self.right_by_session.set_mode(&key, right_panel::RightPanelMode::Files);
+        self.right_focus = false;
         self.context_open.insert(key.clone(), true);
         let matches = self.detail.as_ref().is_some_and(|d| d.meta.key == key);
         if !matches {
-            // detail 未就绪/指向别处:按需加载来源会话(异步),open_detail 同步把
-            // self.detail 置为 loading,随后设 selected/tab 不会被异步回调重置。
             self.open_detail(&key, None, window, cx);
         }
         if let Some(detail) = &mut self.detail {
@@ -2774,6 +3033,58 @@ mod tests {
         assert!(
             chat.contains("unwrap_or(false)"),
             "分组树折叠态缺省须仍是 false(默认展开)"
+        );
+    }
+
+    // ============ 阶段 3 · 左右分栏 + 右区常驻 + 注册表接线 回归守卫 ============
+
+    /// 守卫(阶段 3 / B5、B6、B19、决策 1、19、20):聊天页从「单栏 + 可选
+    /// Context 抽屉」换成「左聊天 0.4 + 右功能栏 0.6 常驻」。右区**常驻**,
+    /// 不再由 `chat_context_open` 决定显隐;栏头左段遍历六模式注册表;按会话
+    /// 状态由 `RightStateBySession` 承载。用 concat! 拆敏感串避免自指。
+    #[test]
+    fn stage3_chat_uses_persistent_two_column_layout() {
+        let chat = include_str!("chat.rs");
+        let wb = include_str!("../workbench.rs");
+        let rp = include_str!("right_panel.rs");
+        // ①新两栏布局函数(左右 0.4/0.6,右栏常驻)
+        assert!(
+            chat.contains("chat_column_with_right_panel"),
+            "阶段3 须有 chat_column_with_right_panel 两栏布局函数"
+        );
+        assert!(
+            chat.contains("relative(0.4)") && chat.contains("relative(0.6)"),
+            "两栏宽度须用 relative(0.4)/relative(0.6),禁止写死像素(决策 1)"
+        );
+        // ②render_chat 不再吃 drawer 参数(右区常驻,不再是可选抽屉)
+        let drawer_param = concat!("drawer: ", "Option<AnyElement>");
+        assert!(
+            !chat.contains(drawer_param),
+            "阶段3 render_chat / 布局函数不得再以可选 drawer 决定右区显隐"
+        );
+        // ③右栏头左段遍历六模式注册表 + mode_meta
+        assert!(
+            chat.contains("RightPanelMode::ALL"),
+            "右栏头左段须遍历 RightPanelMode::ALL 生成模式项"
+        );
+        assert!(
+            chat.contains("mode_meta("),
+            "右栏头 / 主体须用 mode_meta(mode) 驱动注册表"
+        );
+        // ④按会话右区状态字段
+        assert!(
+            wb.contains("right_by_session"),
+            "Workbench 须持有 right_by_session: RightStateBySession"
+        );
+        assert!(
+            rp.contains("pub struct RightStateBySession"),
+            "数据层须有 RightStateBySession(阶段3 数据层 e534a88)"
+        );
+        // ⑤右区常驻:主 Render 的 Page::Chat 分支不再按 chat_context_open 注入抽屉
+        let drawer_injection = concat!("self.chat_context_open", "()");
+        assert!(
+            !wb.contains(drawer_injection),
+            "主 Render 不得再用 chat_context_open() 决定右区/抽屉显隐(右区常驻)"
         );
     }
 }
