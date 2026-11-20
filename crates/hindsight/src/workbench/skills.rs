@@ -17,7 +17,11 @@ use hindsight_core::skills::{
 enum SkillNav {
     All,
     /// 有两份及以上真实拷贝的(链接不算)
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     Duplicated,
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     Owner(SkillOwner),
     Project(PathBuf),
 }
@@ -189,6 +193,8 @@ impl Workbench {
     }
 
     /// 侧栏 Starred 式的行:点当前项回到 All,否则切到它
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     fn toggle_skill_scope(&mut self, nav: SkillNav, cx: &mut Context<Self>) {
         let next = if self.skills.nav == nav {
             SkillNav::All
@@ -392,7 +398,7 @@ impl Workbench {
             .h_full()
             .child(
                 v_flex()
-                    .w(self.columns().1)
+                    .w(self.right_list_width())
                     .h_full()
                     .flex_shrink_0()
                     .bg(theme.colors.list)
@@ -722,6 +728,8 @@ impl Workbench {
     /// Skills 页的侧栏导航,替换会话导航:All Skills / Duplicated 两行,再接 Agents(共享
     /// 目录排第一)/ Projects 两组(`sidebar_groups`,与会话、记忆侧栏同一套组件与单选模型),
     /// 计数是 skill 数
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     pub(super) fn render_skills_nav(&self, cx: &Context<Self>) -> AnyElement {
         let counts = &self.skills.counts;
         let nav = &self.skills.nav;

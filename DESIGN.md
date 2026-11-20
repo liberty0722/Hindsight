@@ -411,5 +411,7 @@ scripts/build_and_run.sh --verify
 - **会话入口**：顶栏面包屑分组树是唯一切会话入口，点开才懒加载该 agent 全量会话，按项目分组、每组默认展开最多 5 条、超出显示「展开更多 (N)」；「☆ 已收藏」置顶。新建统一走顶栏 `+`。
 - **三级联动**：agent → 对话窗口 → 项目派生 → 右区目录树；文件浏览忽略 `target/` `.git/` `node_modules/`，已打开文件按项目隔离。
 - **当前会话操作**：详情页整页取消；导出 / 在文件管理器显示 / 绑定项目 / 复制路径·ID·交接 / 收藏 / 删除等头部菜单操作收进顶栏 `[⋯]`「当前会话」分组，远程会话不出现删除。
-- **收尾登记**：阶段 6 删除整页后遗留的侧栏行渲染 / 整页 nav 等符号暂以模块级 `allow(dead_code)` 登记保留（B25 筛选下拉、差异 / 清理后续接线与测试辅助仍需复用），物理删除另立「死代码清理」任务；数据层 `right_panel.rs` 已改为精准局部标注。
+- **死代码物理清理（收尾①）**：阶段 6 删除整页后的孤立符号（`render_session_list` 整页、`switch_session` / `close_session`、`CloseResult` import、`right_panel.rs` 的 `group` / `label` / `remove` / `len` / `is_empty` / `new` 与 `ChatTreeEntry` 冗余字段）已物理删除；所有模块级 `#![allow(dead_code)]` 已删除，`chat_column_with_drawer` 收进 `#[cfg(test)]`。与 `columns()` / `sidebar_groups()` / B25 筛选下拉活代码交织的侧栏组件体系及枚举变体保留，改为**精准局部 `#[allow(dead_code)]`（带原因说明）**，编译零 warning。
+- **资料库 940 / 1180 比例重排（收尾②）**：记忆 / 技能「列表 + 阅读面」的列表宽由 `list_width_for_viewport(viewport)` 按窗口宽派生（右区 60% 的约 34%，clamp `[200, 240]`）：1180 窗口右区 ≈708 → 列表 240 / 阅读面 468；940 窗口右区 ≈564 → 列表 200 / 阅读面 364，仍不够时用 `[聚焦 ⤢]`。右区主体改用 `mode_meta(mode).view` 注册表驱动分派，洞察看板按宽度换行、清理候选列表 + 栏头批量操作、差异并排 / 内联自适应。
+- **可复现验证**：`HINDSIGHT_RIGHT_MODE=memory|skills|insights|cleanup|diff` 让冷启动直接进对应右区模式（不带变量行为不变，默认「文件」），配合窗口 resize 到 1180×760 / 940×620 做六模式逐档真机复核（列表 / 阅读面比例、看板换行、右栏头六模式文字不缩、无溢出 / 塌缩）。
 

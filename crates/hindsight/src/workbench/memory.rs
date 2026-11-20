@@ -32,6 +32,8 @@ enum MemoryNav {
     All,
     /// All Memory 下的 User memory 行(会话侧栏 Starred 的同位):只列用户记忆
     User,
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     Agent(AgentId),
     /// 空串是没归属的一组(侧栏的 Unknown project 行)
     Project(String),
@@ -397,7 +399,7 @@ impl Workbench {
             .h_full()
             .child(
                 v_flex()
-                    .w(self.columns().1)
+                    .w(self.right_list_width())
                     .h_full()
                     .flex_shrink_0()
                     .bg(theme.colors.list)
@@ -565,6 +567,8 @@ impl Workbench {
     /// Memory 页的侧栏导航,替换会话导航(All Sessions / Starred、Agents / Projects):
     /// All Memory / User memory 两行,再接 Agents / Projects 两组(`sidebar_groups`,与会话
     /// 侧栏同一套组件、同一个单选模型)按记忆文件计数
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     pub(super) fn render_memory_nav(&self, cx: &Context<Self>) -> AnyElement {
         let counts = &self.memory.counts;
         let nav = &self.memory.nav;

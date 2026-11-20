@@ -5,9 +5,6 @@
 //!
 //! 尺寸随界面缩放(`ui_zoom`):常量写成 `Zpx`,表达式里的字面量写 `zpx(…)`。
 //! 裸 `px` 只留给不该跟着放大的东西:1px 发丝线、窗口尺寸、测试。
-// 阶段 9 收尾登记:LEAD_INSET / SUB_INDENT / ROW_HEIGHT_SUB 是删侧栏后的
-// 遗留尺度常量,暂保留供后续布局复用(物理清理另立任务)。
-#![allow(dead_code)]
 use std::collections::HashSet;
 use std::ops::{Add, Mul, Neg, Sub};
 
@@ -298,9 +295,13 @@ pub fn lead_slot(width: impl Into<Pixels>, child: impl IntoElement) -> Div {
         .child(child)
 }
 /// 行左内边距 = 26.75(轴) − 9(槽位半宽) − 10(SIDEBAR_EDGE,容器那一半)
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 pub const LEAD_INSET: Zpx = axis_inset(LEAD_BOX, SIDEBAR_EDGE);
 /// 分组项(agent/项目)相对轴的右缩进,表达从属。
 /// 压轴的只有主导航行与组头;分组项一律偏这么多。
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 pub const SUB_INDENT: Zpx = Zpx(12.);
 // 组头(Agents / Projects)没有自己的内边距常量:NAV_ICON 的 chevron 按自己的框居中压轴
 //(见 workbench.rs group_header);靠首字母字形宽度反推的 GROUP_HEAD_INSET 已删(2026-09-22)。
@@ -329,6 +330,8 @@ pub fn sidebar_title(title: &'static str, window: &Window) -> Div {
 pub const ROW_HEIGHT: Zpx = Zpx(32.);
 /// 侧栏子级行高(分组展开项:agent/项目)——比主导航低一级,
 /// 配 FONT_CAPTION 形成侧栏纵向层级(macOS 原生侧栏惯例)
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 pub const ROW_HEIGHT_SUB: Zpx = Zpx(26.);
 
 /// 侧栏搜索入口与局部搜索输入共用的外壳；文字输入本身不再叠加组件默认边框。

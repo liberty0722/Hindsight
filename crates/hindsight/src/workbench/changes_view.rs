@@ -69,6 +69,8 @@ pub(super) struct ChangesPanel {
     /// 只看改动:不画未改动行
     pub(super) only_changes: bool,
     /// 专注:隐藏侧栏与会话列,让改动面板占满窗口(并排对比需要宽度)
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     pub(super) focus: bool,
     pub(super) show_scratch: bool,
     pub(super) list_scroll: ScrollHandle,
@@ -589,6 +591,8 @@ fn pill(label: impl Into<SharedString>, theme: &gpui_component::Theme) -> Div {
 
 impl Workbench {
     /// 改动面板是否处于专注模式(打开 + 用户开启)。关闭面板时不该继续隐藏侧栏
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     pub(super) fn changes_focus(&self) -> bool {
         self.detail
             .as_ref()

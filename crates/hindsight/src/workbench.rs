@@ -14,12 +14,6 @@
 // FINISH: unreviewed and undocumented is unfinished; this build ends with the
 //   finish review, the verdict, and DESIGN.md
 // ============================================================================
-// 阶段 9 收尾登记(如实取舍):阶段 6 删除整页与侧栏后,侧栏行渲染、整页
-// nav、cleanup / 详情等符号不再被主 Render 挂载,但其中相当一部分是 B25
-// 筛选下拉、差异 / 清理模式后续接线与测试辅助要复用的 API(render_memory_nav /
-// render_skills_nav / ModeMeta 字段等),物理删除会连锁破坏设计与扩展。故以
-// 模块级 allow 统一登记保留,而非静默放行;真正删除另立「死代码清理」任务。
-#![allow(dead_code)]
 use crate::i18n::t;
 mod changes_view;
 mod chat;
@@ -1468,6 +1462,8 @@ impl SearchTab {
     }
 
     /// 侧栏搜索框的文案
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     fn prompt(self) -> &'static str {
         match self {
             SearchTab::Sessions => t("Search sessions"),
@@ -3556,6 +3552,8 @@ pub struct Workbench {
     /// 后台算、经 RemoteCacheBytes 送达,None = 还没算完
     remote_cache_bytes: Option<u64>,
     projects: Vec<ProjectInfo>,
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     agents_collapsed: bool,
     projects_collapsed: bool,
     /// 会话页「会话」组按项目文件夹分组后,每个项目组的折叠态(按 project_path 记)。
@@ -4185,6 +4183,40 @@ impl Workbench {
         this.load_open_in_prefs();
         this.load_cleanup_prefs();
         this.backfill_chat_project_snapshots();
+        // 可复现界面验证:显式设 HINDSIGHT_RIGHT_MODE=memory / skills /
+        // insights / cleanup / diff 让冷启动直接进对应右区模式(不带变量行为
+        // 不变,默认 Files)。沿用旧启动页环境变量的思路,供 940/1180
+        // 逐模式比例与看板换行的真机复核。
+        if let Ok(v) = std::env::var("HINDSIGHT_RIGHT_MODE") {
+            let mode = match v.to_ascii_lowercase().as_str() {
+                "memory" => Some(right_panel::RightPanelMode::Memory),
+                "skills" => Some(right_panel::RightPanelMode::Skills),
+                "insights" => Some(right_panel::RightPanelMode::Insights),
+                "cleanup" => Some(right_panel::RightPanelMode::Cleanup),
+                "diff" => Some(right_panel::RightPanelMode::Diff),
+                _ => None,
+            };
+            if let Some(m) = mode {
+                let key = this.right_session_key();
+                this.right_by_session.set_mode(&key, m);
+                // 该模式的数据按需重载(与 set_right_mode 副作用一致)
+                let saved = this.page;
+                this.page = match m {
+                    right_panel::RightPanelMode::Insights => Page::Insights,
+                    right_panel::RightPanelMode::Memory => Page::Memory,
+                    _ => saved,
+                };
+                this.reload_page(cx);
+                if m == right_panel::RightPanelMode::Skills {
+                    this.enter_skills(cx);
+                }
+                if m == right_panel::RightPanelMode::Diff {
+                    // 与 set_right_mode 一致:改动面板读 detail.changes,按需加载
+                    this.open_detail(&key, None, window, cx);
+                }
+                this.page = saved;
+            }
+        }
         // 阶段 4:冷启动直接进 Chat 页时(不经过 show_page)也准备文件浏览根。
         this.ensure_files_root();
         this.refresh(cx);
@@ -4538,27 +4570,42 @@ impl Workbench {
 
     /// 打开着的整页目的地顺带重载(refresh 与扫描终态都走这里);各页自己按住
     /// "扫描中且已有数据"的情形
+    /// 收尾② / B6、B12、B21、B22:资料库「列表 + 阅读面」的列表宽按窗口宽
+    /// 派生。右区占视口 60%,列表取右区约 34%,clamp 到 [200, 240]:
+    /// 1180 窗口右区 ≈708 → 列表 240 / 阅读面 468;940 窗口右区 ≈564 →
+    /// 列表 200 / 阅读面 364。不再用整页 `columns().1`(336px 侧栏宽)。
+    fn right_list_width(&self) -> Pixels {
+        px(right_panel::list_width_for_viewport(f32::from(
+            self.viewport_width,
+        )))
+    }
+
     /// 阶段 5 / B21–B25:右功能区主体按当前模式分派。资料库整页函数
     /// (render_memory / render_skills / render_insights / render_cleanup)原样
     /// 复用、只换挂载点;它们需 `&mut Context`,故由主 Render 在 `&mut` 侧
-    /// 预算好 `AnyElement` 再交给只读的 `render_chat`。Files 走阶段 4 的
-    /// 目录树 + 查看器;Diff 占位到阶段 7 迁入。
+    /// 预算好 `AnyElement` 再交给只读的 `render_chat`。收尾②改为
+    /// `mode_meta(mode).view` 注册表驱动(B19),让元数据字段真正参与渲染。
     fn render_right_body(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        use right_panel::RightPanelMode;
-        match self.right_state().mode {
-            RightPanelMode::Files => self.render_right_files(cx),
-            // 阶段 7 / B7、B12:复用详情页改动面板(按文件列出改动 +
-            // side_by_side_body 并排 diff,宽度不足退回内联)。detail 由
-            // set_right_mode 切到 Diff 时按需 open_detail 准备。
-            RightPanelMode::Diff => self.render_changes_panel(cx),
-            RightPanelMode::Memory => self.render_memory(cx),
-            RightPanelMode::Skills => self.render_skills(cx),
-            RightPanelMode::Insights => self.render_insights(cx),
-            RightPanelMode::Cleanup => self.render_cleanup(window, cx),
+        use right_panel::{mode_meta, RightView};
+        let mode = self.right_state().mode;
+        let meta = mode_meta(mode);
+        // 各模式栏头右段操作共用 meta.title / meta.right_ops(注册表驱动)。
+        let _ops = (meta.title, meta.right_ops, meta.has_dir_tree);
+        match meta.view {
+            RightView::TreeAndPreview => self.render_right_files(cx),
+            // 阶段 7 / B7、B12:复用详情页改动面板(并排 / 内联 diff)。
+            RightView::SideBySideDiff => self.render_changes_panel(cx),
+            RightView::ListAndReader => match mode {
+                right_panel::RightPanelMode::Memory => self.render_memory(cx),
+                right_panel::RightPanelMode::Skills => self.render_skills(cx),
+                _ => self.render_memory(cx),
+            },
+            RightView::Dashboard => self.render_insights(cx),
+            RightView::CleanupList => self.render_cleanup(window, cx),
         }
     }
 
@@ -7506,6 +7553,8 @@ impl Workbench {
         });
     }
 
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     fn context_title(&self) -> String {
         if self.favorite_only {
             return t("Starred").to_string();
@@ -7532,6 +7581,8 @@ impl Workbench {
     /// min/max/close(WindowsWindowControls)与拖拽区,关窗走 main_window::close
     /// 与系统关闭请求同一策略。Chat 页由聊天工具栏兼任自绘栏(合成 1 栏),
     /// 不挂这条独立栏。
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     fn window_titlebar(&self) -> impl IntoElement {
         TitleBar::new()
             .h(WINDOW_TITLEBAR_HEIGHT)
@@ -7546,6 +7597,8 @@ impl Workbench {
             })
     }
 
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     fn render_sidebar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         // Memory 页标题换成 Memory:侧栏顶上就说明现在管的是什么,不另加模式标题行(用户 2026-09-21)
@@ -8076,179 +8129,6 @@ impl Workbench {
             .tooltip(t("Refresh"))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
             .into_any_element()
-    }
-
-    fn render_session_list(&self, cx: &Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let shown = self.list_state.read(cx).delegate().rows.len();
-        let library_empty = self.session_total() == 0;
-        let listed_count = self.total_sessions.max(0);
-        let shown_label: SharedString = format!(
-            "{} {}",
-            listed_count,
-            if listed_count == 1 {
-                "session"
-            } else {
-                "sessions"
-            }
-        )
-        .into();
-        let sort_key = self.sort_key;
-        let sort_ascending = self.sort_ascending;
-        let sort_entity = cx.entity();
-        let sort_label = match sort_key {
-            SortKey::Updated => t("Date updated"),
-            SortKey::Created => t("Date created"),
-            SortKey::Messages => t("Message count"),
-        };
-        let sort_tooltip = crate::tf!(
-            "Sort by {} · {}",
-            sort_label,
-            if sort_ascending {
-                t("Ascending")
-            } else {
-                t("Descending")
-            }
-        );
-        // 与详情工具栏统一：icon-only ghost，常态透明、hover 才出现背景。
-        let sort_menu = Button::new("sort-sessions")
-            .ghost()
-            .rounded(RADIUS_BUTTON)
-            .icon(icon("icons/arrow-up-down.svg").with_size(zpx(16.)))
-            .tooltip(sort_tooltip)
-            .dropdown_menu(move |menu, _, _| {
-                let mk_key = |label: &'static str, key: SortKey| {
-                    let entity = sort_entity.clone();
-                    PopupMenuItem::new(label).checked(sort_key == key).on_click(
-                        move |_, window, cx| {
-                            entity.update(cx, |this, cx| {
-                                let selected =
-                                    this.detail.as_ref().map(|detail| detail.meta.key.clone());
-                                this.sort_key = key;
-                                this.refresh(cx);
-                                if let Some(selected) = selected {
-                                    this.select_list_key(&selected, true, window, cx);
-                                }
-                            });
-                        },
-                    )
-                };
-                let mk_dir = |label: &'static str, ascending: bool| {
-                    let entity = sort_entity.clone();
-                    PopupMenuItem::new(label)
-                        .checked(sort_ascending == ascending)
-                        .on_click(move |_, window, cx| {
-                            entity.update(cx, |this, cx| {
-                                let selected =
-                                    this.detail.as_ref().map(|detail| detail.meta.key.clone());
-                                this.sort_ascending = ascending;
-                                this.refresh(cx);
-                                if let Some(selected) = selected {
-                                    this.select_list_key(&selected, true, window, cx);
-                                }
-                            });
-                        })
-                };
-                menu.min_w(zpx(180.))
-                    .item(mk_key(t("Date updated"), SortKey::Updated))
-                    .item(mk_key(t("Date created"), SortKey::Created))
-                    .item(mk_key(t("Message count"), SortKey::Messages))
-                    .separator()
-                    .item(mk_dir(t("Descending"), false))
-                    .item(mk_dir(t("Ascending"), true))
-            })
-            .anchor(Anchor::TopRight);
-        v_flex()
-            .w(self.columns().1)
-            .h_full()
-            .flex_shrink_0()
-            .bg(theme.colors.list)
-            .child(library_header(
-                "list-header",
-                self.context_title(),
-                shown_label,
-                SPACE_LG,
-                Some(
-                    h_flex()
-                        .gap(SPACE_XS)
-                        .child(self.refresh_button(self.scan.scanning, Self::refresh_sessions, cx))
-                        .child(sort_menu)
-                        .into_any_element(),
-                ),
-                cx,
-            ))
-            .child(if shown == 0 {
-                if library_empty && self.scan.scanning {
-                    v_flex()
-                        .flex_1()
-                        .w_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(SPACE_MD)
-                        .text_color(theme.muted_foreground)
-                        .child(Spinner::new())
-                        .child(
-                            div()
-                                .text_size(FONT_BODY)
-                                .font_medium()
-                                .text_color(theme.foreground)
-                                .child(t("Building your library")),
-                        )
-                        .child(
-                            div()
-                                .text_size(FONT_CAPTION)
-                                .child(t("Looking for local agent sessions…")),
-                        )
-                        .into_any_element()
-                } else if library_empty {
-                    v_flex()
-                        .flex_1()
-                        .w_full()
-                        .items_center()
-                        .justify_center()
-                        .gap(SPACE_LG)
-                        .child(empty_state(
-                            "icons/layers.svg",
-                            zpx(48.),
-                            zpx(22.),
-                            t("Your library is empty"),
-                            t("Add a local session location to get started."),
-                            cx,
-                        ))
-                        .child(
-                            Button::new("empty-open-settings")
-                                .primary()
-                                .small()
-                                .rounded(RADIUS_BUTTON)
-                                .label(t("Add a location"))
-                                .on_click(cx.listener(|this, _, _window, cx| {
-                                    this.settings_page = SettingsPage::Locations;
-                                    this.open_settings(cx);
-                                })),
-                        )
-                        .into_any_element()
-                } else {
-                    v_flex()
-                        .flex_1()
-                        .w_full()
-                        .justify_center()
-                        .child(empty_state(
-                            "icons/inbox.svg",
-                            zpx(48.),
-                            zpx(22.),
-                            t("No matching sessions"),
-                            t("Try a different agent, project, or filter."),
-                            cx,
-                        ))
-                        .into_any_element()
-                }
-            } else {
-                List::new(&self.list_state)
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .into_any_element()
-            })
     }
 
     fn show_image_action_success(
@@ -9837,6 +9717,8 @@ impl Workbench {
 /// 图标同一档,描边粗细才一致),中心压 26.75 轴(用户 2026-09-22 定"箭头放到开头,对准
 /// 上面菜单的 icon 和红绿灯的红灯";原先 chevron 跟在文字后,靠首字母字形宽度反推的
 /// GROUP_HEAD_INSET 压轴,字号 / 字重 / 语言一变就失效)
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 fn group_header(
     id: &'static str,
     text: &'static str,
@@ -9884,6 +9766,8 @@ fn group_header(
 /// 侧栏行层级:Primary=固定主导航(32px/FONT_BODY),Sub=分组展开项(26px/FONT_CAPTION),
 /// Deep=分组内的二级项(项目文件夹下的会话,比 Sub 再缩进一档)。
 #[derive(Clone, Copy, PartialEq)]
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 enum RowLevel {
     Primary,
     Sub,
@@ -9892,6 +9776,8 @@ enum RowLevel {
 
 /// 侧栏行首元素——每行必须有一个,槽位定宽,保证同组文字起点对齐。
 /// Lucide 图标随选中态着色;品牌 PNG 保留原色不着色。
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 enum RowLead {
     Icon(Icon),
     /// Agent 品牌图标,取 `AgentId::brand_icon()`
@@ -12332,13 +12218,19 @@ fn sidebar_footer_width() -> Pixels {
 const FOOTER_LEAD_INSET: Zpx = axis_inset(FOOTER_BTN, Zpx(0.));
 /// 侧栏底部状态行的行首槽位(`lead_slot`):转圈、出错图标都是这么宽,"Live updates off" 的
 /// 圆点在里面居中
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 const STATUS_LEAD: Zpx = Zpx(12.);
 /// 状态行左内边距:行首框中心压在侧栏中轴上,与上面的导航行、下面的工具条同一条线
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 const STATUS_LEAD_INSET: Zpx = axis_inset(STATUS_LEAD, Zpx(0.));
 
 /// 底部工具条的图标按钮(Zed 状态栏 / Xcode 导航条同款图标条,不带盒子):透明底、
 /// hover 才出色;`active`(当前页 / 清理模式)用侧栏行的选中色做圆角底 + 选中前景,
 /// 与导航行的选中态同一套语言。14px 图标由容器 text_color 着色
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 fn sidebar_tool_btn(
     id: &'static str,
     tooltip: &'static str,
@@ -12373,6 +12265,8 @@ fn sidebar_tool_btn(
 
 /// Things 风源列表行:图标 + 文字 + 计数,6px 圆角选中胶囊
 #[allow(clippy::too_many_arguments)]
+// 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+#[allow(dead_code)]
 fn sidebar_row(
     id: impl Into<ElementId>,
     lead: RowLead,

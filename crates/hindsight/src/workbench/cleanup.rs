@@ -493,6 +493,8 @@ impl Workbench {
         self.detail = self.cleanup.saved_detail.take();
         cx.notify();
     }
+    // 收尾①:整页侧栏组件体系(B25 筛选下拉后续接线保留),局部精准标注。
+    #[allow(dead_code)]
     pub(super) fn toggle_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.cleanup.open {
             self.leave_cleanup(cx);

@@ -16,7 +16,7 @@ use gpui_component::menu::PopupMenuItem;
 use gpui_component::popover::Popover;
 use gpui_component::text::TextView;
 use hindsight_core::chat::{
-    self, ChatMessage, ChatMessageKind, ChatRole, CliEvent, CloseResult, ModelPreset, SendAction,
+    self, ChatMessage, ChatMessageKind, ChatRole, CliEvent, ModelPreset, SendAction,
     SessionSet,
 };
 use hindsight_core::models::{AgentId, TranscriptMessage};
@@ -312,27 +312,6 @@ impl ChatState {
         });
     }
 
-    // 阶段 2b 起切会话只走面包屑分组树(点历史行 → open_sidebar_session_in_chat
-    // 按 source_key 复用/派生窗口)。直接切自建窗口的入口暂留,阶段 6 删整页时
-    // 与 ⌘K 一起统一清理,先放行避免 dead_code 噪声。
-    #[allow(dead_code)]
-    pub(super) fn switch_session(
-        &mut self,
-        id: u64,
-        window: &mut Window,
-        cx: &mut Context<Workbench>,
-    ) {
-        self.save_draft(cx);
-        if self.set.switch(id) {
-            self.load_draft(window, cx);
-            self.persist();
-            cx.notify();
-        } else {
-            // 即使没切换,草稿也变了(保存了当前输入),落盘
-            self.persist();
-        }
-    }
-
     pub(super) fn add_session(&mut self, window: &mut Window, cx: &mut Context<Workbench>) {
         self.save_draft(cx);
         // 已有空会话(还没发首条消息)就切过去,不再新建一个——否则连点 +
@@ -390,36 +369,6 @@ impl ChatState {
         }
         // open_from_source 已把 active_id 指向目标窗口(新建或复用)
         self.load_draft(window, cx);
-        self.persist();
-        cx.notify();
-    }
-
-    // 阶段 2b 起分组树不再放「关闭对话」按钮(用户 2026-11-20:点击别处即关闭,
-    // 该按钮多余),本方法暂无调用点;能力不删,阶段 6 删整页时与 ⌘K 一并清理,
-    // 先放行避免 dead_code 噪声。
-    #[allow(dead_code)]
-    pub(super) fn close_session(
-        &mut self,
-        id: u64,
-        window: &mut Window,
-        cx: &mut Context<Workbench>,
-    ) {
-        self.save_draft(cx);
-        let old_active = self.set.active_id;
-        match self.set.close(id) {
-            CloseResult::Removed(ix) => {
-                if ix < self.scrolls.len() {
-                    self.scrolls.remove(ix);
-                }
-            }
-            CloseResult::Cleared => {
-                // 最后一个会话被「清空重置」:草稿也清空,输入框同步
-                self.load_draft(window, cx);
-            }
-        }
-        if self.set.active_id != old_active {
-            self.load_draft(window, cx);
-        }
         self.persist();
         cx.notify();
     }
@@ -825,10 +774,11 @@ pub(super) fn chat_column_with_right_panel(
         .into_any_element()
 }
 
-/// 阶段 1/2 几何守卫复用的夹具:消息流与一条可选侧栏并排共用中间层。
-/// 阶段 3 起生产聊天页已改用 `chat_column_with_right_panel`(右区常驻),
-/// 本函数仅保留给既有无头 bounds 守卫,阶段 6 随整页删除一并清理。
-#[allow(dead_code)]
+/// 无头 bounds 守卫复用的夹具:消息流与一条可选侧栏并排共用中间层。
+/// 仅测试编译(`#[cfg(test)]`):阶段 3 起生产聊天页已改用
+/// `chat_column_with_right_panel`(右区常驻),本函数只服务 chat_column 及
+/// workbench.rs 的旧三段 / 抽屉几何守卫。
+#[cfg(test)]
 pub(super) fn chat_column_with_drawer(
     bg: Hsla,
     header: AnyElement,
@@ -1466,7 +1416,7 @@ impl Workbench {
 
     /// 阶段 3 / 决策 19:右区状态按会话(source_key)记;纯新建会话用固定 key,
     /// 保证同一空会话窗口内切模式 / 收起也能还原。
-    fn right_session_key(&self) -> String {
+    pub(super) fn right_session_key(&self) -> String {
         self.chat
             .set
             .active()
@@ -3751,7 +3701,7 @@ mod tests {
             "阶段6 冷启动直进主界面,不再读启动环境变量"
         );
         let start = wb.find("fn initial() -> Self").unwrap();
-        let body = &wb[start..start + 160];
+        let body: String = wb[start..].chars().take(160).collect();
         assert!(
             body.contains("Page::Chat") && !body.contains("Page::Sessions"),
             "Page::initial() 须直接返回 Chat(无 Sessions 分支)"
@@ -3781,7 +3731,7 @@ mod tests {
         let cv = include_str!("changes_view.rs");
         // ①Diff 主体复用改动面板(不再是占位)
         assert!(
-            wb.contains("RightPanelMode::Diff => self.render_changes_panel(cx)"),
+            wb.contains("RightView::SideBySideDiff => self.render_changes_panel(cx)"),
             "右区 Diff 模式须复用 render_changes_panel(按文件列出改动 + 并排 diff)"
         );
         assert!(
@@ -3848,17 +3798,93 @@ mod tests {
         let allow_dead = concat!("#![allow(dead_", "code)]");
         assert!(
             !rp.contains(allow_dead),
-            "阶段9 right_panel.rs 须删除过渡模块级 allow(dead_code),改精准局部标注"
+            "right_panel.rs 须无模块级 allow(dead_code)(冗余 API 已物理删除)"
         );
         assert!(
-            wb.contains("阶段 9 收尾登记"),
-            "workbench 子树整页遗留符号须以阶段9 收尾登记注释如实登记保留原因"
+            !wb.contains(allow_dead),
+            "workbench 子树须无模块级 allow(dead_code)(物理清理完成)"
         );
         // DESIGN.md 同步(存在且含 B 方案 v2 单壳 / 右区模式描述)
         let design = include_str!("../../../../DESIGN.md");
         assert!(
             design.contains("B 方案 v2") || design.contains("右功能区"),
             "阶段9 须同步 DESIGN.md(页面结构/模式列表)"
+        );
+    }
+
+    // ============ 收尾① 死代码物理清理 回归守卫 ============
+
+    /// 守卫(收尾①):阶段 6 删整页后的过渡模块级 `allow(dead_code)` 全部删除;
+    /// 孤立死代码物理删除(render_session_list 整页、switch_session/
+    /// close_session、CloseResult import、right_panel 冗余 API);
+    /// 与活代码/B25 接线交织的侧栏组件体系改用精准局部标注(带原因说明)。
+    /// ui.rs / workbench.rs / right_panel.rs 无模块级 allow,right_panel.rs
+    /// 零局部 allow(注册表 API 已物理清理),编译零 warning。
+    #[test]
+    fn cleanup_physically_removes_dead_code_allows() {
+        let wb = include_str!("../workbench.rs");
+        let ui = include_str!("../ui.rs");
+        let chat = include_str!("chat.rs");
+        let rp = include_str!("right_panel.rs");
+        let module_allow = concat!("#![allow(dead_", "code)]");
+        let local_allow = concat!("#[allow(dead_", "code)]");
+        for (name, src) in [("workbench.rs", wb), ("ui.rs", ui), ("right_panel.rs", rp)] {
+            assert!(
+                !src.contains(module_allow),
+                "{name} 须删除模块级 allow(dead_code)(死代码物理清理)"
+            );
+        }
+        assert!(
+            !rp.contains(local_allow),
+            "right_panel.rs 须删除所有局部 allow(dead_code)(冗余 API 已物理删除)"
+        );
+        // 孤立死代码须物理删除(用 concat 拆串避免自指)
+        let session_list = concat!("fn render_session", "_list");
+        assert!(!wb.contains(session_list), "整页 session_list 须物理删除");
+        let switch = concat!("fn switch", "_session");
+        let close = concat!("fn close", "_session");
+        assert!(!chat.contains(switch), "switch_session 须物理删除");
+        assert!(!chat.contains(close), "close_session 须物理删除");
+    }
+
+    // ============ 收尾② 资料库 940/1180 比例重排 回归守卫 ============
+
+    /// 守卫(收尾② / B6、B12、B21、B22、决策 17):资料库模式(记忆/技能)的
+    /// 列表 + 阅读面按窗口宽度派生——1180 宽右区 708 → 列表 240 / 阅读面 468,
+    /// 940 宽右区 564 → 列表 200 / 阅读面 364;右区主体用 `mode_meta(mode).view`
+    /// 注册表驱动分派;洞察看板按宽度换行。用 concat! 拆串避免自指。
+    #[test]
+    fn library_modes_use_responsive_list_reader_widths() {
+        let wb = include_str!("../workbench.rs");
+        let mem = include_str!("memory.rs");
+        let sk = include_str!("skills.rs");
+        // ①列表宽按 viewport 派生(不再用整页 columns().1)
+        let list_width = concat!("right_list_width", "(");
+        assert!(
+            wb.contains(list_width),
+            "须有 right_list_width(viewport_width) 按窗口宽派生右区列表宽"
+        );
+        assert!(
+            mem.contains("right_list_width") && sk.contains("right_list_width"),
+            "记忆 / 技能列表宽须改用右区派生宽(不再用整页 columns().1)"
+        );
+        // ②两档宽度阈值(1180 → 240 / 940 → 200)在纯函数里
+        let rp = include_str!("right_panel.rs");
+        assert!(
+            rp.contains("240.0") && rp.contains("200.0"),
+            "列表宽须有 240 / 200 两档(1180 / 940)"
+        );
+        // ③用注册表 view 驱动右区主体分派
+        let meta_view = concat!("mode_meta(mode).", "view");
+        assert!(
+            wb.contains(meta_view) || wb.contains("meta.view"),
+            "右区主体须用 mode_meta(mode).view 注册表驱动分派"
+        );
+        // ④可复现逐模式验证入口
+        let env_mode = concat!("HINDSIGHT_RIGHT", "_MODE");
+        assert!(
+            wb.contains(env_mode),
+            "须有 HINDSIGHT_RIGHT_MODE 验证入口(940/1180 逐模式真机复核)"
         );
     }
 }

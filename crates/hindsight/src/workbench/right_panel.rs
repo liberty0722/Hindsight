@@ -1,6 +1,6 @@
 // B 方案 v2 右区常驻功能区的数据 / 状态层(六模式注册表、按会话状态、
-// 目录树按需展开、输入节点条、分组树聚合)。纯逻辑、不依赖 gpui,可确定性
-// 单测;阶段 3–8 已完成 GPUI 渲染接线,阶段 9 删除过渡 allow(dead_code)。
+// 目录树按需展开、输入节点条、分组树聚合、资料库列表宽按窗口派生)。
+// 纯逻辑、不依赖 gpui,可确定性单测;阶段 3–9 已完成 GPUI 渲染接线。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -42,31 +42,8 @@ impl RightPanelMode {
         Self::Cleanup,
     ];
 
-    // 注册表 API 完整性保留(B19):group()/label() 供后续加模式/文档使用,
-    // 当前渲染走 meta.group 字段与 label_key(),故精准放行 dead_code。
-    #[allow(dead_code)]
-    pub fn group(self) -> ModeGroup {
-        match self {
-            Self::Files | Self::Diff => ModeGroup::Workspace,
-            Self::Memory | Self::Skills | Self::Insights | Self::Cleanup => ModeGroup::Library,
-        }
-    }
-
-    /// UI 层再过 i18n;这里保持纯数据,不耦合 crate::i18n。
-    #[allow(dead_code)]
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Files => "File browser",
-            Self::Diff => "Diff",
-            Self::Memory => "Memory",
-            Self::Skills => "Skills",
-            Self::Insights => "Insights",
-            Self::Cleanup => "Clean up",
-        }
-    }
-
     /// 右栏头纯文字项的 i18n key(阶段 3 接线)。与 locales/zh-Hans.json
-    /// 中已有词条对齐,label() 保留作英文回退/文档用。
+    /// 中已有词条对齐,是六模式显示文案的唯一来源。
     pub fn label_key(self) -> &'static str {
         match self {
             Self::Files => "Files",
@@ -108,7 +85,7 @@ pub enum RightView {
 /// 注册表项元数据,对应文档「{标题, 分组, 栏头右段操作, 主体视图, 是否带树, 状态记忆 key}」。
 /// 阶段 9:部分字段(right_ops/view/has_dir_tree/title)供后续栏头/主体接线保留,
 /// 精准放行 dead_code。
-#[allow(dead_code)]
+
 #[derive(Debug, Clone, Copy)]
 pub struct ModeMeta {
     pub title: &'static str,
@@ -205,7 +182,7 @@ pub struct RightStateBySession {
 }
 
 /// 按会话(source_key)存取右区状态;只存打开过的会话,关闭会话时 `remove`。
-#[allow(dead_code)]
+
 impl RightStateBySession {
     pub fn new() -> Self {
         Self::default()
@@ -232,18 +209,6 @@ impl RightStateBySession {
         let mut s = self.get(key);
         s.collapsed = collapsed;
         self.set(key, s);
-    }
-
-    pub fn remove(&mut self, key: &str) {
-        self.by_session.remove(key);
-    }
-
-    pub fn len(&self) -> usize {
-        self.by_session.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.by_session.is_empty()
     }
 }
 
@@ -406,14 +371,8 @@ pub struct OpenFilesByProject {
     by_project: HashMap<String, Vec<String>>,
 }
 
-#[allow(dead_code)]
-impl OpenFilesByProject {
-    pub fn new() -> Self {
-        Self {
-            by_project: HashMap::new(),
-        }
-    }
 
+impl OpenFilesByProject {
     /// 打开(或激活)一个文件:已存在则不动顺序,避免重复标签。
     pub fn open(&mut self, project: &str, path: &str) {
         let files = self.by_project.entry(project.to_string()).or_default();
@@ -508,18 +467,25 @@ impl RightFilesState {
     }
 }
 
+// ---- 收尾② / B6、B12:资料库列表宽按窗口宽派生(纯逻辑,可单测) ----
+
+/// 右区列表宽(逻辑像素):右区占视口 60%,列表取右区约 34%,clamp [200,240]。
+/// 1180 窗口右区 ≈708 → 240(阅读面 468);940 窗口右区 ≈564 → 200(阅读面 364)。
+pub fn list_width_for_viewport(viewport_width: f32) -> f32 {
+    let right = viewport_width * 0.6;
+    (right * 0.34).clamp(200.0, 240.0)
+}
+
 // ---- 阶段 2b / B2b · 顶栏面包屑分组树(懒加载数据聚合,纯逻辑) ----
 
 use hindsight_core::models::SessionMeta;
 
 /// 分组树里的一行:一条历史会话。只留渲染要用的字段,`SessionMeta` 的拷贝。
-#[allow(dead_code)]
+
 #[derive(Debug, Clone)]
 pub struct ChatTreeEntry {
     pub key: String,
     pub title: String,
-    pub project_path: String,
-    pub project_name: String,
 }
 
 impl From<&SessionMeta> for ChatTreeEntry {
@@ -527,8 +493,6 @@ impl From<&SessionMeta> for ChatTreeEntry {
         Self {
             key: s.key.clone(),
             title: s.title.clone(),
-            project_path: s.project_path.clone(),
-            project_name: s.project_name.clone(),
         }
     }
 }
@@ -689,7 +653,7 @@ mod tests {
 
     #[test]
     fn open_files_isolated_by_project() {
-        let mut s = OpenFilesByProject::new();
+        let mut s = OpenFilesByProject::default();
         s.open("Hindsight", "chat.rs");
         s.open("Hindsight", "README.md");
         s.open("Hindsight", "chat.rs"); // 去重
@@ -810,14 +774,14 @@ mod tests {
     #[test]
     fn six_modes_split_into_two_groups_and_registry_is_complete() {
         assert_eq!(RightPanelMode::ALL.len(), 6);
-        // 工作区 2 + 资料库 4
+        // 工作区 2 + 资料库 4(分组取自注册表项)
         let ws = RightPanelMode::ALL
             .iter()
-            .filter(|m| m.group() == ModeGroup::Workspace)
+            .filter(|m| mode_meta(**m).group == ModeGroup::Workspace)
             .count();
         let lib = RightPanelMode::ALL
             .iter()
-            .filter(|m| m.group() == ModeGroup::Library)
+            .filter(|m| mode_meta(**m).group == ModeGroup::Library)
             .count();
         assert_eq!(ws, 2);
         assert_eq!(lib, 4);
@@ -825,14 +789,9 @@ mod tests {
         let mut keys = std::collections::HashSet::new();
         for m in RightPanelMode::ALL {
             let meta = mode_meta(m);
-            assert!(!meta.title.is_empty());
-            assert_eq!(meta.group, m.group());
-            assert!(
-                keys.insert(meta.state_key),
-                "state_key 重复: {}",
-                meta.state_key
-            );
-            assert_eq!(meta.title, m.label());
+            assert!(!meta.title.is_empty(), "注册表标题须非空");
+            assert!(!m.label_key().is_empty(), "模式显示文案 key 须非空");
+            assert!(keys.insert(meta.state_key), "state_key 重复: {}", meta.state_key);
         }
         // 只有文件浏览带目录树;差异并排;记忆/技能列表+阅读;洞察看板;清理列表
         assert!(mode_meta(RightPanelMode::Files).has_dir_tree);
@@ -884,11 +843,9 @@ mod tests {
         by.set_mode("s1", RightPanelMode::Skills);
         assert!(by.get("s1").collapsed, "切模式不应重置收起态");
         assert_eq!(by.get("s1").memory_filter, "R6Game", "切模式不应清筛选");
-        assert_eq!(by.len(), 2);
-        // 关闭会话清理,回退默认
-        by.remove("s1");
-        assert_eq!(by.get("s1").mode, RightPanelMode::Files);
-        assert_eq!(by.len(), 1);
+        // 未写过的会话回退默认(缺省即 Files / 展开 / 空筛选)
+        assert_eq!(by.get("fresh").mode, RightPanelMode::Files);
+        assert!(!by.get("fresh").collapsed);
     }
 
     #[test]
@@ -928,5 +885,22 @@ mod tests {
         s.close_file("p2", "z.rs");
         assert_eq!(s.active_file(), None, "关闭当前文件后 p2 无文件则回退到 None");
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 收尾② / B6、B12:资料库列表宽两档——1180 右区 708 → 240(阅读面 468),
+    /// 940 右区 564 → 200(阅读面 364);中间宽度平滑、极窄/极宽 clamp 不越界。
+    #[test]
+    fn list_width_has_two_responsive_steps_for_940_and_1180() {
+        let w1180 = list_width_for_viewport(1180.0);
+        let w940 = list_width_for_viewport(940.0);
+        assert!((w1180 - 240.0).abs() < 0.01, "1180 宽列表应 240,实得 {w1180}");
+        assert!((w940 - 200.0).abs() < 0.01, "940 宽列表应 200,实得 {w940}");
+        assert!(w940 < w1180, "窄窗口列表须更窄");
+        // 极窄 / 极宽都 clamp 在 [200, 240]
+        assert_eq!(list_width_for_viewport(600.0), 200.0);
+        assert_eq!(list_width_for_viewport(2560.0), 240.0);
+        // 中间宽度单调不减
+        let mid = list_width_for_viewport(1060.0);
+        assert!(mid >= w940 && mid <= w1180, "中间宽度须落在两档之间");
     }
 }
