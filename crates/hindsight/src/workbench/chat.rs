@@ -1246,6 +1246,70 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// 布局批次 L2:统一「代码」主体。左半恒为项目文件树,右半按底层子态
+    /// 切换:Files = 单文件预览(复用 render_right_files 的整套骨架),
+    /// Diff = 会话改动并排 diff 面板(render_changes_panel)。L1 把栏头
+    /// Files/Diff 合成单个 Code 项后,两个 RightView 都经此函数,视觉上
+    /// 始终是「左树 + 右内容」一套界面,不再有独立的文件 / 差异两页。
+    pub(super) fn render_code_body(&self, cx: &Context<Self>) -> AnyElement {
+        let mode = self.right_state().mode;
+        if mode != right_panel::RightPanelMode::Diff {
+            return self.render_right_files(cx);
+        }
+        let theme = cx.theme();
+        let session = self.chat.set.active();
+        if session.source_key.is_none() {
+            return self.right_files_empty(
+                cx,
+                "right-files-empty-no-session",
+                t("No session yet"),
+                t("Create a conversation to browse its project files"),
+            );
+        }
+        let project = right_panel::resolve_project_from_session(
+            &session.source_project_path,
+            &session.source_project_name,
+        );
+        if !project.usable {
+            return self.right_files_empty(
+                cx,
+                "right-files-empty-no-project",
+                t("Unknown project"),
+                t("Bind project"),
+            );
+        }
+        let tree = self.render_right_tree(cx, &project.path);
+        let panel = self.render_changes_panel(cx);
+        h_flex()
+            .id("right-code-body")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .child(
+                v_flex()
+                    .id("right-code-tree")
+                    .w(zpx(220.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .overflow_y_scroll()
+                    .p(SPACE_XS)
+                    .child(tree),
+            )
+            .child(
+                v_flex()
+                    .id("right-code-diff")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .child(panel),
+            )
+            .into_any_element()
+    }
+
     /// 文件浏览空态(无会话 / 无项目两种,带稳定 id 供无头回归)。
     fn right_files_empty(
         &self,
@@ -3840,10 +3904,14 @@ mod tests {
         let wb = include_str!("../workbench.rs");
         let chat = include_str!("chat.rs");
         let cv = include_str!("changes_view.rs");
-        // ①Diff 主体复用改动面板(不再是占位)
+        // ①L2:工作区 Files/Diff 两子态统一走 render_code_body 代码主体
+        // (左项目文件树 + 右半按子态切预览/并排 diff);并排 diff 仍复用
+        // render_changes_panel / side_by_side_body,不再是独立占位视图。
         assert!(
-            wb.contains("RightView::SideBySideDiff => self.render_changes_panel(cx)"),
-            "右区 Diff 模式须复用 render_changes_panel(按文件列出改动 + 并排 diff)"
+            chat.contains("fn render_code_body")
+                && wb.contains("RightView::TreeAndPreview => self.render_code_body")
+                && wb.contains("RightView::SideBySideDiff => self.render_code_body"),
+            "L2:Files/Diff 两个 RightView 须统一分派到 render_code_body 代码主体"
         );
         assert!(
             cv.contains("fn side_by_side_body"),
@@ -4157,6 +4225,39 @@ mod tests {
         assert!(
             chat.contains("fn render_chat_right_panel(") && chat.contains("Code"),
             "Code 模式须有可见文案"
+        );
+    }
+
+    /// 布局批次 L2:统一代码主体 render_code_body——左半恒为项目文件树,
+    /// 右半按子态切(Files=单文件预览 / Diff=改动并排 diff 面板)。
+    #[test]
+    fn l2_code_body_unifies_tree_and_switches_right_half_by_submode() {
+        let wb = include_str!("../workbench.rs");
+        let chat = include_str!("chat.rs");
+        assert!(
+            chat.contains("fn render_code_body"),
+            "chat.rs 须定义统一代码主体 render_code_body(与文件浏览方法同处)"
+        );
+        let dispatch = concat!("self.render_code_body", "(cx)");
+        let dispatch_count = wb.matches(dispatch).count();
+        assert!(
+            dispatch_count >= 2,
+            "workbench.rs 的 Files/Diff 两个 RightView 须都分派到 render_code_body,实得 {dispatch_count}"
+        );
+        let left_tree = concat!("render_right_tree", "(");
+        assert!(
+            chat.contains(left_tree),
+            "render_code_body 左半须复用项目文件树 render_right_tree"
+        );
+        let preview = concat!("render_right_preview", "(");
+        assert!(
+            chat.contains(preview),
+            "Files 子态右半须复用单文件预览 render_right_preview"
+        );
+        let panel = concat!("render_changes_panel", "(");
+        assert!(
+            chat.contains(panel) || wb.contains(panel),
+            "Diff 子态右半须复用改动面板 render_changes_panel(并排 diff)"
         );
     }
 }

@@ -4615,9 +4615,10 @@ impl Workbench {
         // 各模式栏头右段操作共用 meta.title / meta.right_ops(注册表驱动)。
         let _ops = (meta.title, meta.right_ops, meta.has_dir_tree);
         match meta.view {
-            RightView::TreeAndPreview => self.render_right_files(cx),
-            // 阶段 7 / B7、B12:复用详情页改动面板(并排 / 内联 diff)。
-            RightView::SideBySideDiff => self.render_changes_panel(cx),
+            // L2:工作区 Files/Diff 两子态统一走代码主体(左项目树 + 右半
+            // 按子态切预览/并排 diff),不再是两套独立视图。
+            RightView::TreeAndPreview => self.render_code_body(cx),
+            RightView::SideBySideDiff => self.render_code_body(cx),
             RightView::ListAndReader => match mode {
                 right_panel::RightPanelMode::Memory => self.render_memory(cx),
                 right_panel::RightPanelMode::Skills => self.render_skills(cx),
