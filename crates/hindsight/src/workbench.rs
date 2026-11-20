@@ -4550,19 +4550,10 @@ impl Workbench {
         use right_panel::RightPanelMode;
         match self.right_state().mode {
             RightPanelMode::Files => self.render_right_files(cx),
-            RightPanelMode::Diff => div()
-                .id("right-diff-placeholder")
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .w_full()
-                .items_center()
-                .justify_center()
-                .text_size(FONT_CAPTION)
-                .text_color(cx.theme().muted_foreground)
-                .child(t("Diff"))
-                .child("阶段 7 迁入")
-                .into_any_element(),
+            // 阶段 7 / B7、B12:复用详情页改动面板(按文件列出改动 +
+            // side_by_side_body 并排 diff,宽度不足退回内联)。detail 由
+            // set_right_mode 切到 Diff 时按需 open_detail 准备。
+            RightPanelMode::Diff => self.render_changes_panel(cx),
             RightPanelMode::Memory => self.render_memory(cx),
             RightPanelMode::Skills => self.render_skills(cx),
             RightPanelMode::Insights => self.render_insights(cx),
@@ -6629,11 +6620,11 @@ impl Workbench {
                     self.open_sidebar_session_in_chat(key, window, cx);
                 }
                 PaletteTarget::Memory(key) => {
-                    self.set_right_mode(right_panel::RightPanelMode::Memory, cx);
+                    self.set_right_mode(right_panel::RightPanelMode::Memory, window, cx);
                     self.reveal_memory(key, cx);
                 }
                 PaletteTarget::Skill { name, dir } => {
-                    self.set_right_mode(right_panel::RightPanelMode::Skills, cx);
+                    self.set_right_mode(right_panel::RightPanelMode::Skills, window, cx);
                     self.reveal_skill(&name, dir, cx);
                 }
             }

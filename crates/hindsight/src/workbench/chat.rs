@@ -1035,10 +1035,10 @@ impl Workbench {
                     .when(is_current, |d| d.border_b_2().border_color(theme.primary))
                     .hover(move |s| s.bg(theme.muted.opacity(0.4)))
                     .child(t(RightPanelMode::label_key(mode)))
-                    .on_click(move |_, _, cx| {
+                    .on_click(move |_, window, cx| {
                         entity
                             .update(cx, |this: &mut Workbench, cx| {
-                                this.set_right_mode(mode, cx);
+                                this.set_right_mode(mode, window, cx);
                             })
                             .ok();
                     }),
@@ -1216,7 +1216,7 @@ impl Workbench {
                             .child(""),
                     )
                 })
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     entity
                         .update(cx, |this: &mut Workbench, cx| {
                             if is_dir {
@@ -1224,6 +1224,14 @@ impl Workbench {
                                     &row_project,
                                     &row_rel,
                                     &row_abs,
+                                );
+                            } else if has_diff {
+                                // 阶段 7 / B9:改动文件统一切到 Diff 并定位。
+                                this.open_chat_file(
+                                    row_rel.clone(),
+                                    ContextTab::Diff,
+                                    window,
+                                    cx,
                                 );
                             } else {
                                 this.right_files
@@ -1374,12 +1382,26 @@ impl Workbench {
     }
 
     /// 切右区模式(写回按会话状态)。阶段 5 会在此承接 show_page 副作用。
-    pub(super) fn set_right_mode(&mut self, mode: right_panel::RightPanelMode, cx: &mut Context<Self>) {
+    pub(super) fn set_right_mode(
+        &mut self,
+        mode: right_panel::RightPanelMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = self.right_session_key();
         self.right_by_session.set_mode(&key, mode);
         self.right_focus = false;
         if mode == right_panel::RightPanelMode::Files {
             self.ensure_files_root();
+        }
+        // 阶段 7 / B7:改动面板读 self.detail.changes,切到 Diff 时按需加载
+        // 来源会话详情(同步置 loading 态),保证差异主体有数据。
+        if mode == right_panel::RightPanelMode::Diff {
+            if let Some(source_key) = self.chat.set.active().source_key.clone() {
+                if !self.detail.as_ref().is_some_and(|d| d.meta.key == source_key) {
+                    self.open_detail(&source_key, None, window, cx);
+                }
+            }
         }
         // 阶段 5 / 决策 19、21:承接原 show_page 的副作用(进洞察重载统计、
         // 进记忆重载记忆文档、进技能扫描)。迁移后 page 恒为 Chat,而
@@ -1510,15 +1532,16 @@ impl Workbench {
             // 纯新建对话没有项目归属,右区 Files 走空态。
             return;
         };
-        // 展开右区(= 不收起)+ 切 Files;右区常驻,不再由 context_open 显隐。
-        self.right_by_session.set_collapsed(&key, false);
-        self.right_by_session.set_mode(&key, right_panel::RightPanelMode::Files);
-        self.right_focus = false;
+        // 阶段 7 / B9:改动卡 / 文件 [差异] 入口(ContextTab::Diff)统一切到
+        // Diff 模式并定位;普通文件链接切 Files。右区常驻、展开、清聚焦。
+        let mode = if matches!(tab, ContextTab::Diff) {
+            right_panel::RightPanelMode::Diff
+        } else {
+            right_panel::RightPanelMode::Files
+        };
+        self.set_right_mode(mode, window, cx);
         self.context_open.insert(key.clone(), true);
-        let matches = self.detail.as_ref().is_some_and(|d| d.meta.key == key);
-        if !matches {
-            self.open_detail(&key, None, window, cx);
-        }
+        // detail.context.selected/tab 供差异定位与 [跳回消息] 复用。
         if let Some(detail) = &mut self.detail {
             if detail.meta.key == key {
                 detail.context.open = true;
@@ -2033,10 +2056,11 @@ impl Workbench {
                 m = m
                     .item({
                         let e = nav_entity.clone();
-                        PopupMenuItem::new(t("Clean Up Sessions")).on_click(move |_, _, cx| {
+                        PopupMenuItem::new(t("Clean Up Sessions")).on_click(move |_, window, cx| {
                             e.update(cx, |this: &mut Workbench, cx| {
                                 this.set_right_mode(
                                     right_panel::RightPanelMode::Cleanup,
+                                    window,
                                     cx,
                                 )
                             })
@@ -3643,6 +3667,41 @@ mod tests {
         assert!(
             wb.contains("let right_body = self.render_right_body(window, cx)"),
             "主 Render 须预算右区主体并交给 render_chat(单壳)"
+        );
+    }
+
+    // ============ 阶段 7 · 差异模式 回归守卫 ============
+
+    /// 守卫(阶段 7 / B7、B9、B10、B12):右区 Diff 模式复用 changes_view 的
+    /// `render_changes_panel` / `side_by_side_body`(并排/内联自适应);所有
+    /// `[差异]` 入口统一切到 Diff 并定位;`[跳回消息]` 复用 jump_to_change。
+    #[test]
+    fn stage7_diff_mode_wires_changes_panel_and_entries() {
+        let wb = include_str!("../workbench.rs");
+        let chat = include_str!("chat.rs");
+        let cv = include_str!("changes_view.rs");
+        // ①Diff 主体复用改动面板(不再是占位)
+        assert!(
+            wb.contains("RightPanelMode::Diff => self.render_changes_panel(cx)"),
+            "右区 Diff 模式须复用 render_changes_panel(按文件列出改动 + 并排 diff)"
+        );
+        assert!(
+            cv.contains("fn side_by_side_body"),
+            "差异主体须复用 side_by_side_body(并排 diff)"
+        );
+        assert!(
+            cv.contains("can_full") || cv.contains("MIN_SIDE_WIDTH"),
+            "差异并排/内联须按宽度自适应(708 并排 / 564 内联 / 聚焦)"
+        );
+        // ②[差异]入口统一切 Diff(阶段 3/4 的 open_chat_file 与树改动标记)
+        assert!(
+            chat.contains("RightPanelMode::Diff") || wb.contains("set_right_mode(right_panel::RightPanelMode::Diff"),
+            "[差异]/改动卡/文件链接入口须切到 Diff 模式"
+        );
+        // ③[跳回消息] 映射
+        assert!(
+            cv.contains("fn jump_to_change") || wb.contains("jump_to_change("),
+            "[跳回消息] 须复用 jump_to_change(seq/msg_ix 映射)"
         );
     }
 }
