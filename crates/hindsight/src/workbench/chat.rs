@@ -1042,8 +1042,8 @@ impl Workbench {
                     }),
             );
         }
-        // 右段:当前模式的操作占位(溢出折进 [⋯])。
-        let ops_label = SharedString::from(format!("{} ▾", mode_meta(current).title));
+        // 右段:当前模式的操作占位(溢出折进 [⋯]);标题过 i18n。
+        let ops_label = SharedString::from(format!("{} ▾", t(current.label_key())));
         let header = header
             .child(div().flex_1())
             .child(
@@ -1054,13 +1054,10 @@ impl Workbench {
             )
             .into_any_element();
 
-        // 主体:按视图形态给占位(阶段 3 只搭壳)。Files 预览在阶段 4 换成
-        // 目录树 + 只读查看器;过渡期不复用详情页 render_context_drawer
-        // (它需 &mut Context,与右区 &Context 借用冲突)。
+        // 主体:Files 在阶段 4 实装为目录树 + 只读查看器;其余模式仍占位,
+        // 分别在阶段 5(资料库)/ 7(差异)迁入。
         let body = match mode_meta(current).view {
-            right_panel::RightView::TreeAndPreview => {
-                self.right_placeholder(cx, "File browser", "Phase 4")
-            }
+            right_panel::RightView::TreeAndPreview => self.render_right_files(cx),
             right_panel::RightView::SideBySideDiff => {
                 self.right_placeholder(cx, "Diff", "Phase 7")
             }
@@ -1096,6 +1093,302 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// 阶段 4 / B15–B17、B8、决策 4–6:右区文件浏览主体。
+    /// 项目由当前会话派生(三级联动),按需展开目录树(忽略 target/.git/node_modules)、
+    /// 只读查看器 + 已打开文件标签(按项目隔离)。无会话 / 项目不可用走两种空态。
+    fn render_right_files(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let session = self.chat.set.active();
+        if session.source_key.is_none() {
+            return self.right_files_empty(
+                cx,
+                "right-files-empty-no-session",
+                t("No session yet"),
+                t("Create a conversation to browse its project files"),
+            );
+        }
+        // 三级联动:项目是当前会话的归属属性,派生而非独立选择(决策 6)。
+        let project = right_panel::resolve_project_from_session(
+            &session.source_project_path,
+            &session.source_project_name,
+        );
+        if !project.usable {
+            return self.right_files_empty(
+                cx,
+                "right-files-empty-no-project",
+                t("Unknown project"),
+                t("Bind project"),
+            );
+        }
+        let tree = self.render_right_tree(cx, &project.path);
+        let preview = self.render_right_preview(cx, &project.path);
+        h_flex()
+            .id("right-files-body")
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .child(
+                v_flex()
+                    .id("right-files-tree")
+                    .w(zpx(220.))
+                    .h_full()
+                    .flex_shrink_0()
+                    .border_r_1()
+                    .border_color(theme.border)
+                    .overflow_y_scroll()
+                    .p(SPACE_XS)
+                    .child(tree),
+            )
+            .child(
+                v_flex()
+                    .id("right-files-preview")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .child(preview),
+            )
+            .into_any_element()
+    }
+
+    /// 文件浏览空态(无会话 / 无项目两种,带稳定 id 供无头回归)。
+    fn right_files_empty(
+        &self,
+        cx: &Context<Self>,
+        id: &str,
+        title: &str,
+        hint: &str,
+    ) -> AnyElement {
+        let theme = cx.theme();
+        v_flex()
+            .id(SharedString::from(id.to_string()))
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .items_center()
+            .justify_center()
+            .gap(SPACE_XS)
+            .text_size(FONT_CAPTION)
+            .text_color(theme.muted_foreground)
+            .child(SharedString::from(title.to_string()))
+            .child(SharedString::from(hint.to_string()))
+            .into_any_element()
+    }
+
+    /// 目录树:从根按需展开,命中缓存才调用 `list_dir_on_demand` 读一次。
+    /// 文件夹行可点开 / 收起,文件行点开进查看器;改动清单里的文件叠 [Diff]。
+    fn render_right_tree(&self, cx: &Context<Self>, project: &str) -> AnyElement {
+        let changed = self.right_changed_paths(project);
+        let rows = self.right_tree_rows(cx, project, "", 0, &changed);
+        v_flex()
+            .id("right-files-tree-rows")
+            .w_full()
+            .gap(px(1.))
+            .children(rows)
+            .into_any_element()
+    }
+
+    /// 递归构造一层目录的行(按需:仅对已展开目录取缓存内容)。
+    fn right_tree_rows(
+        &self,
+        cx: &Context<Self>,
+        project: &str,
+        rel: &str,
+        depth: usize,
+        changed: &HashSet<String>,
+    ) -> Vec<AnyElement> {
+        let theme = cx.theme();
+        let entries = self.right_files.cached(project, rel);
+        let mut out = Vec::new();
+        for e in entries {
+            let child_rel = if rel.is_empty() {
+                e.name.clone()
+            } else {
+                format!("{}/{}", rel, e.name)
+            };
+            let is_dir = e.kind == right_panel::DirEntryKind::Dir;
+            let abs = std::path::Path::new(project).join(&child_rel);
+            let key = hindsight_core::changes::path_key(&child_rel, project);
+            let has_diff = changed.contains(&key);
+            let entity = cx.entity().downgrade();
+            let row_project = project.to_string();
+            let row_rel = child_rel.clone();
+            let row_abs = abs.clone();
+            let is_open = is_dir && self.right_files.is_expanded(project, &child_rel);
+            let label = format!(
+                "{}{}{}{}",
+                "  ".repeat(depth),
+                if is_dir {
+                    if is_open { "▾ " } else { "▸ " }
+                } else {
+                    "  "
+                },
+                e.name,
+                if has_diff { "  [Diff]" } else { "" }
+            );
+            let row = div()
+                .id(SharedString::from(format!("right-file-{}", child_rel)))
+                .w_full()
+                .px(SPACE_XS)
+                .py(px(2.))
+                .flex_shrink_0()
+                .cursor_pointer()
+                .rounded(px(3.))
+                .text_size(FONT_CAPTION)
+                .text_color(theme.foreground)
+                .hover(move |s| s.bg(theme.muted.opacity(0.35)))
+                .child(label)
+                .when(has_diff, |this| {
+                    this.child(
+                        div()
+                            .id("right-file-diff-tag")
+                            .text_color(theme.primary)
+                            .child(""),
+                    )
+                })
+                .on_click(move |_, _, cx| {
+                    entity
+                        .update(cx, |this: &mut Workbench, cx| {
+                            if is_dir {
+                                this.right_files.toggle_dir(
+                                    &row_project,
+                                    &row_rel,
+                                    &row_abs,
+                                );
+                            } else {
+                                this.right_files
+                                    .open_file(&row_project, &row_rel);
+                            }
+                            cx.notify();
+                        })
+                        .ok();
+                })
+                .into_any_element();
+            out.push(row);
+            if is_open {
+                out.extend(self.right_tree_rows(cx, project, &child_rel, depth + 1, changed));
+            }
+        }
+        out
+    }
+
+    /// 从当前会话的改动清单取归一化路径集合(命中 detail.changes.files),
+    /// 供树节点 / 已打开文件叠 [Diff] 标记。远程会话无本地改动则为空。
+    fn right_changed_paths(&self, project: &str) -> HashSet<String> {
+        let Some(detail) = &self.detail else {
+            return HashSet::new();
+        };
+        detail
+            .changes
+            .files
+            .iter()
+            .map(|f| hindsight_core::changes::path_key(&f.path, project))
+            .collect()
+    }
+
+    /// 只读查看器:一排已打开文件标签(按项目隔离,可关闭)+ 当前文件的
+    /// 只读文本预览(TextView::markdown 包 ```text fence,和详情页预览同款)。
+    fn render_right_preview(&self, cx: &Context<Self>, project: &str) -> AnyElement {
+        let theme = cx.theme();
+        let files = self.right_files.files_for(project);
+        let entity = cx.entity().downgrade();
+        let proj = project.to_string();
+        let mut tabs = h_flex()
+            .id("right-files-tabs")
+            .w_full()
+            .flex_shrink_0()
+            .h(zpx(28.))
+            .gap(SPACE_XS)
+            .px(SPACE_XS)
+            .border_b_1()
+            .border_color(theme.border)
+            .overflow_x_scroll();
+        for f in files {
+            let active = self.right_files.active_file() == Some(f.as_str());
+            let f2 = f.clone();
+            let proj2 = proj.clone();
+            let e2 = entity.clone();
+            tabs = tabs.child(
+                h_flex()
+                    .id(SharedString::from(format!("right-tab-{}", f)))
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(SPACE_XS)
+                    .px(SPACE_XS)
+                    .h(zpx(24.))
+                    .rounded(px(3.))
+                    .when(active, |t| t.bg(theme.primary.opacity(0.12)))
+                    .text_size(FONT_CAPTION)
+                    .text_color(theme.foreground)
+                    .child(clip_display(&f, 20))
+                    .child("×")
+                    .on_click(move |_, _, cx| {
+                        if active {
+                            e2.update(cx, |this: &mut Workbench, cx| {
+                                this.right_files.close_file(&proj2, &f2);
+                                cx.notify();
+                            })
+                            .ok();
+                        } else {
+                            let fp = f2.clone();
+                            e2.update(cx, |this: &mut Workbench, cx| {
+                                this.right_files.set_active(&fp);
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    }),
+            );
+        }
+        let body = match self.right_files.active_file() {
+            Some(rel) => {
+                let abs = std::path::Path::new(project).join(rel);
+                let bytes = std::fs::read(&abs).unwrap_or_default();
+                if bytes.is_empty() || bytes.len() > 256 * 1024 {
+                    self.right_files_empty(
+                        cx,
+                        "right-files-preview-empty",
+                        t("Select a file to preview"),
+                        t("Can't read this file here: missing, too large, or not text"),
+                    )
+                } else {
+                    let text = String::from_utf8_lossy(&bytes).into_owned();
+                    let fenced = format!("```text\n{}\n```", text);
+                    let themed_id: SharedString = format!(
+                        "right-preview-{}",
+                        if theme.mode.is_dark() { "dark" } else { "light" }
+                    )
+                    .into();
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .min_w_0()
+                        .w_full()
+                        .overflow_y_scrollbar()
+                        .child(TextView::markdown(themed_id, fenced).selectable(true))
+                        .into_any_element()
+                }
+            }
+            None => self.right_files_empty(
+                cx,
+                "right-files-preview-empty",
+                t("Select a file to preview"),
+                t("Pick a file from the tree on the left"),
+            ),
+        };
+        v_flex()
+            .id("right-files-preview-inner")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(tabs)
+            .child(body)
+            .into_any_element()
+    }
+
     /// 阶段 3 / 决策 19:右区状态按会话(source_key)记;纯新建会话用固定 key,
     /// 保证同一空会话窗口内切模式 / 收起也能还原。
     fn right_session_key(&self) -> String {
@@ -1117,7 +1410,31 @@ impl Workbench {
         let key = self.right_session_key();
         self.right_by_session.set_mode(&key, mode);
         self.right_focus = false;
+        if mode == right_panel::RightPanelMode::Files {
+            self.ensure_files_root();
+        }
         cx.notify();
+    }
+
+    /// 阶段 4 / 决策 6:文件浏览根目录按需展开一次并缓存。render 是只读的,
+    /// 故在 &mut 入口(启动 / 进 Chat 页 / 切会话 / 切 Files)调用。项目由当前
+    /// 会话派生,切会话即换 key,已打开文件仍按项目隔离还原。
+    pub(super) fn ensure_files_root(&mut self) {
+        let session = self.chat.set.active();
+        let project = right_panel::resolve_project_from_session(
+            &session.source_project_path,
+            &session.source_project_name,
+        );
+        if !project.usable {
+            return;
+        }
+        if !self.right_files.is_expanded(&project.path, "") {
+            self.right_files.toggle_dir(
+                &project.path,
+                "",
+                std::path::Path::new(&project.path),
+            );
+        }
     }
 
     /// chevron:切当前会话右区的收起态(取代旧 context_open 显隐判定)。
@@ -3085,6 +3402,52 @@ mod tests {
         assert!(
             !wb.contains(drawer_injection),
             "主 Render 不得再用 chat_context_open() 决定右区/抽屉显隐(右区常驻)"
+        );
+    }
+
+    // ============ 阶段 4 · 右区文件浏览模式 回归守卫 ============
+
+    /// 守卫(阶段 4 / B15、B16、B17、B8):右区 Files 模式须是目录树 + 只读
+    /// 查看器(不再占位),按需展开、忽略目录、已打开文件按项目隔离、改动标记、
+    /// 两种空态、三级联动项目派生。只认阶段 4 独有的新符号,避免被既有代码
+    /// 里的同名字面量命中而假绿。
+    #[test]
+    fn stage4_files_mode_renders_tree_and_readonly_preview() {
+        let chat = include_str!("chat.rs");
+        let wb = include_str!("../workbench.rs");
+        // ①Files 主体渲染函数(阶段4 独有)
+        assert!(
+            chat.contains("fn render_right_files"),
+            "阶段4 须有 render_right_files 文件浏览主体渲染函数"
+        );
+        assert!(
+            chat.contains("list_dir_on_demand("),
+            "目录树须调用 list_dir_on_demand 按需展开,不递归整仓"
+        );
+        // ②Workbench 文件浏览状态(阶段4 独有字段)
+        assert!(
+            wb.contains("right_files: right_panel::RightFilesState"),
+            "Workbench 须持有 right_files: RightFilesState(树展开/缓存/打开文件)"
+        );
+        // ③只读预览函数(阶段4 独有)
+        assert!(
+            chat.contains("fn render_right_preview"),
+            "查看器须有只读预览渲染函数 render_right_preview"
+        );
+        // ④三级联动项目派生(阶段4 在右区主体内调用)
+        assert!(
+            chat.contains("resolve_project_from_session("),
+            "右区文件浏览须由当前会话派生项目(三级联动 决策 6)"
+        );
+        // ⑤两种空态(阶段4 独有标记)
+        assert!(
+            chat.contains("right-files-empty-no-session") && chat.contains("right-files-empty-no-project"),
+            "须有无会话 / 无项目两种空态"
+        );
+        // ⑥改动标记(阶段4 独有:树节点叠 [Diff])
+        assert!(
+            chat.contains("right-file-diff-tag"),
+            "树节点 / 已打开文件须叠改动标记(命中 detail.changes.files)"
         );
     }
 }

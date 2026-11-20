@@ -3655,6 +3655,8 @@ pub struct Workbench {
     /// 阶段 3 / 决策 19:右功能区按会话(source_key)记忆的状态(模式 / 收起 /
     /// 记忆·技能筛选)。右区常驻,取代 chat_context_open 的显隐判定。
     right_by_session: right_panel::RightStateBySession,
+    /// 阶段 4 / B15、B16:文件浏览状态(树展开缓存 / 已打开文件 / 当前文件)。
+    right_files: right_panel::RightFilesState,
     /// [聚焦 ⤢] 临时态:右区占满、左聊天暂隐;不进按会话状态(决策 19)。
     right_focus: bool,
     /// 最近一次显式选择(不分 agent),per-agent 无记录时若仍在该会话的
@@ -4175,6 +4177,7 @@ impl Workbench {
             preferred_terminal: HashMap::new(),
             context_open: HashMap::new(),
             right_by_session: right_panel::RightStateBySession::new(),
+            right_files: right_panel::RightFilesState::new(),
             right_focus: false,
             last_terminal: None,
             _subs: subs,
@@ -4183,6 +4186,8 @@ impl Workbench {
         this.load_open_in_prefs();
         this.load_cleanup_prefs();
         this.backfill_chat_project_snapshots();
+        // 阶段 4:冷启动直接进 Chat 页时(不经过 show_page)也准备文件浏览根。
+        this.ensure_files_root();
         this.refresh(cx);
         this._calendar_task = Some(cx.spawn(async move |this, cx| loop {
             cx.background_executor()
@@ -4417,6 +4422,8 @@ impl Workbench {
         self.leave_cleanup(cx);
         if page == Page::Chat {
             self.backfill_chat_project_snapshots();
+            // 阶段 4:进聊天页就按当前会话项目准备文件浏览根目录(缓存一次)。
+            self.ensure_files_root();
         }
         if self.page == page {
             cx.notify();
@@ -4522,6 +4529,8 @@ impl Workbench {
                     cx,
                 );
                 this.show_page(Page::Chat, cx);
+                // 阶段 4 三级联动:切会话后按新项目重绑文件浏览根(show_page 可能早退)。
+                this.ensure_files_root();
             })
             .ok();
         })

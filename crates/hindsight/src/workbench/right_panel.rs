@@ -5,7 +5,7 @@
 // 未使用(二进制 crate 的 dead_code 检查),故模块级放行,第二步接线后删除本属性。
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use hindsight_core::chat::{ChatMessage, ChatRole};
@@ -429,6 +429,78 @@ impl OpenFilesByProject {
     }
 }
 
+// ---- 阶段 4 / B15、B16、决策 4、5:右区文件浏览状态(纯逻辑,可单测) ----
+
+/// 文件浏览模式的状态:展开过的目录(按「项目::相对目录」记,展开才读一次)、
+/// 目录内容缓存、按项目隔离的已打开文件标签、当前查看的文件。
+#[derive(Debug, Default)]
+pub struct RightFilesState {
+    expanded_dirs: HashSet<String>,
+    dir_cache: HashMap<String, Vec<DirEntry>>,
+    open_files: OpenFilesByProject,
+    active_file: Option<String>,
+}
+
+impl RightFilesState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 目录是否已展开。key = 项目路径 + "::" + 相对目录。
+    pub fn is_expanded(&self, project: &str, rel: &str) -> bool {
+        self.expanded_dirs.contains(&Self::dir_key(project, rel))
+    }
+
+    /// 展开 / 收起目录;首次展开时调用 `list_dir_on_demand` 读一次并缓存。
+    pub fn toggle_dir(&mut self, project: &str, rel: &str, abs: &Path) {
+        let key = Self::dir_key(project, rel);
+        if self.expanded_dirs.remove(&key) {
+            return; // 收起
+        }
+        self.expanded_dirs.insert(key.clone());
+        if !self.dir_cache.contains_key(&key) {
+            self.dir_cache
+                .insert(key, list_dir_on_demand(abs));
+        }
+    }
+
+    /// 已缓存的目录内容(未展开或未读则返回空)。
+    pub fn cached(&self, project: &str, rel: &str) -> &[DirEntry] {
+        self.dir_cache
+            .get(&Self::dir_key(project, rel))
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn open_file(&mut self, project: &str, path: &str) {
+        self.open_files.open(project, path);
+        self.active_file = Some(path.to_string());
+    }
+
+    pub fn close_file(&mut self, project: &str, path: &str) {
+        self.open_files.close(project, path);
+        if self.active_file.as_deref() == Some(path) {
+            self.active_file = self.open_files.files_for(project).last().cloned();
+        }
+    }
+
+    pub fn files_for(&self, project: &str) -> &[String] {
+        self.open_files.files_for(project)
+    }
+
+    pub fn active_file(&self) -> Option<&str> {
+        self.active_file.as_deref()
+    }
+
+    pub fn set_active(&mut self, path: &str) {
+        self.active_file = Some(path.to_string());
+    }
+
+    fn dir_key(project: &str, rel: &str) -> String {
+        format!("{}::{}", project, rel)
+    }
+}
+
 // ---- 阶段 2b / B2b · 顶栏面包屑分组树(懒加载数据聚合,纯逻辑) ----
 
 use hindsight_core::models::SessionMeta;
@@ -809,5 +881,44 @@ mod tests {
         by.remove("s1");
         assert_eq!(by.get("s1").mode, RightPanelMode::Files);
         assert_eq!(by.len(), 1);
+    }
+
+    #[test]
+    fn right_files_state_caches_dirs_and_isolates_open_files() {
+        // 展开只读一次:用一个临时目录,两次 toggle(展→收→展)不应重读。
+        let tmp = std::env::temp_dir().join("hindsight_right_files_probe");
+        let _ = std::fs::create_dir_all(&tmp);
+        let _ = std::fs::write(tmp.join("a.txt"), b"a");
+        let sub = tmp.join("sub");
+        let _ = std::fs::create_dir_all(&sub);
+        let _ = std::fs::write(sub.join("b.rs"), b"b");
+        let mut s = RightFilesState::new();
+        assert!(!s.is_expanded("p", ""));
+        s.toggle_dir("p", "", &tmp);
+        assert!(s.is_expanded("p", ""));
+        let first = s.cached("p", "").to_vec();
+        assert_eq!(first.len(), 2, "根目录应含一个文件 + 一个子目录");
+        // 忽略目录不出现(.git / target 之类),这里没有,但根节点应为 Dir/File 两类
+        assert!(first.iter().any(|e| e.name == "a.txt"));
+        s.toggle_dir("p", "", &tmp); // 收起
+        assert!(!s.is_expanded("p", ""));
+        s.toggle_dir("p", "", &tmp); // 再展开:命中缓存
+        assert_eq!(s.cached("p", "").len(), 2, "再展开须命中缓存、不重读");
+
+        // 已打开文件按项目隔离
+        s.open_file("p1", "x.rs");
+        s.open_file("p1", "y.rs");
+        s.open_file("p2", "z.rs");
+        assert_eq!(s.files_for("p1"), &["x.rs".to_string(), "y.rs".to_string()]);
+        assert_eq!(s.files_for("p2"), &["z.rs".to_string()]);
+        assert_eq!(s.active_file(), Some("z.rs"));
+        // 关闭非活跃文件不影响当前活跃
+        s.close_file("p1", "y.rs");
+        assert_eq!(s.active_file(), Some("z.rs"), "关闭非活跃文件不应改 active");
+        assert_eq!(s.files_for("p1"), &["x.rs".to_string()]);
+        // 关闭当前活跃文件后回退(p2 已无文件 → None)
+        s.close_file("p2", "z.rs");
+        assert_eq!(s.active_file(), None, "关闭当前文件后 p2 无文件则回退到 None");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
