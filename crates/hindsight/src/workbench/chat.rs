@@ -1444,7 +1444,9 @@ impl Workbench {
             .child(agent_dd)
             .child(model_dd)
             .child(crumb)
-            .child(div().flex_1())
+            // 空白占位兼任窗口拖拽区:只让空白处可拖窗,不盖住两侧按钮——
+            // 整行挂 Drag 会回 HTCAPTION 吞掉里面所有按钮点击(踩坑 #65)。
+            .child(div().flex_1().window_control_area(WindowControlArea::Drag))
             .children(self.render_chat_project_controls(cx))
             .child(
                 Button::new("chat-settings")
@@ -1469,10 +1471,67 @@ impl Workbench {
                         cx.listener(|this, _, window, cx| this.chat.clear_active(window, cx)),
                     ),
             )
-            .child(nav_menu);
+            .child(nav_menu)
+                    .child(
+                // 自绘窗口控制按钮:系统 caption 已隐藏(appears_transparent),
+                // 这条工具栏兼任标题栏。Windows 靠 window_control_area 映射成
+                // 系统热区(HTMINBUTTON/HTMAXBUTTON/HTCLOSE),点击交给系统;
+                // 其它平台用 on_click 兜底。按钮热区与中间空白 Drag 并存。
+                h_flex()
+                    .id("chat-window-controls")
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(Self::window_ctrl_button(
+                        "chat-win-min", "icons/window-minimize.svg",
+                        WindowControlArea::Min, cx,
+                    ))
+                    .child(Self::window_ctrl_button(
+                        "chat-win-max", "icons/window-maximize.svg",
+                        WindowControlArea::Max, cx,
+                    ))
+                    .child(Self::window_ctrl_button(
+                        "chat-win-close", "icons/window-close.svg",
+                        WindowControlArea::Close, cx,
+                    )),
+            );
 
         // 单横条:顶栏只有一行,不再挂 render_chat_tabs 那行多会话标签。
         toolbar.into_any_element()
+    }
+
+    /// 自绘窗口控制按钮(工具栏兼任标题栏时用)。Windows 的原生 caption 已隐藏,
+    /// `window_control_area` 把本按钮映射成系统热区(HTMINBUTTON/HTMAXBUTTON/
+    /// HTCLOSE),点击由系统处理;其它平台用 on_click 兜底调用窗口 API。
+    fn window_ctrl_button(
+        id: &'static str,
+        icon_path: &'static str,
+        area: WindowControlArea,
+        cx: &App,
+    ) -> impl IntoElement {
+        let fg = cx.theme().foreground;
+        let hover_bg = cx.theme().muted.opacity(0.4);
+        let is_windows = cfg!(target_os = "windows");
+        div()
+            .id(SharedString::from(id))
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(zpx(34.))
+            .h(zpx(28.))
+            .rounded(px(4.))
+            .text_color(fg)
+            .hover(move |s| s.bg(hover_bg))
+            .when(is_windows, |this| this.window_control_area(area))
+            .when(!is_windows, |this| {
+                this.on_click(move |_, window, cx| match area {
+                    WindowControlArea::Min => window.minimize_window(),
+                    WindowControlArea::Max => window.zoom_window(),
+                    WindowControlArea::Close => crate::main_window::close(window, cx),
+                    _ => {}
+                })
+            })
+            .child(icon(icon_path).with_size(zpx(13.)))
     }
 
     /// 页面导航菜单里每个页面的显示名。
@@ -2567,5 +2626,55 @@ mod tests {
         // 顶栏仍单行:没有第二行标签栏
         let call = concat!("self.render_chat_tabs", "(cx)");
         assert!(!chat.contains(call), "顶栏仍是单横条,无第二行标签栏");
+    }
+
+    /// 守卫(用户 2026-11-20:系统标题栏与工具栏合并成一条自绘栏,整窗全页统一):
+    /// WindowOptions 全平台统一 appears_transparent:true(Windows 后端据此收掉原生
+    /// caption),app 自管拖拽;Chat 页由工具栏兼任自绘标题栏(窗口按钮 + Drag),
+    /// 其它页面挂 root 全宽自绘 TitleBar;侧栏不再挂 TitleBar(避免双栏/错位);
+    /// 设置窗口判定含 Windows 分支。源码级契约,concat! 拆串避免自指恒假。
+    #[test]
+    fn main_window_uses_unified_client_titlebar() {
+        let main = include_str!("../main.rs");
+        let wb = include_str!("../workbench.rs");
+        let settings = include_str!("../settings.rs");
+        let chat = include_str!("chat.rs");
+        // ①窗口级:全平台统一 appears_transparent:true,不再有 Windows 专属 false 分支
+        assert!(
+            main.contains("appears_transparent: true"),
+            "主窗口 titlebar 须统一 appears_transparent:true(隐藏原生 caption)"
+        );
+        assert!(
+            !main.contains("appears_transparent: false"),
+            "不得再有 appears_transparent:false 的原生 caption 分支"
+        );
+        assert!(
+            main.contains("app_owns_titlebar_drag: true"),
+            "自绘标题栏须自管窗口拖拽(app 自绘)"
+        );
+        // ②非 Chat 页:root 顶部挂全宽自绘 TitleBar;Chat 页不挂(由工具栏兼任)
+        assert!(
+            wb.contains("child(self.window_titlebar())"),
+            "主窗 root 顶部须挂全宽自绘 window_titlebar(非 Chat 页)"
+        );
+        let titlebar_cond = concat!("self.page != Page::", "Chat");
+        assert!(
+            wb.contains(titlebar_cond),
+            "root 的独立自绘栏须仅在非 Chat 页挂(Chat 页让工具栏兼任,合成 1 栏)"
+        );
+        assert!(
+            !wb.contains(".child(TitleBar::new().h(WINDOW_TITLEBAR_HEIGHT)"),
+            "侧栏内不得再挂 TitleBar(避免与 root 全宽栏成双栏/错位)"
+        );
+        // ③Chat 工具栏兼任自绘栏:窗口控制按钮 + 中间空白 Drag 热区
+        let win_btn = concat!("window_ctrl_", "button");
+        let drag = concat!("WindowControlArea::", "Drag");
+        assert!(chat.contains(win_btn), "Chat 工具栏须有自绘窗口控制按钮(合并成 1 栏)");
+        assert!(chat.contains(drag), "Chat 工具栏中间空白须是窗口拖拽区(自绘标题栏)");
+        // ④设置窗口判据:Windows 也挂自绘 TitleBar
+        assert!(
+            settings.contains("cfg!(target_os = \"windows\")"),
+            "设置窗口 show_titlebar 须含 Windows 分支(隐藏原生 caption 后仍有关窗/拖拽面)"
+        );
     }
 }

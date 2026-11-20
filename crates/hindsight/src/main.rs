@@ -50,25 +50,22 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<WindowHandle<Root>> {
     // 上次关掉时在哪块屏、什么位置就开回哪;bounds 是所选屏幕内的相对坐标,
     // 必须和 display_id 一起给(见 main_window 模块头)
     let (window_bounds, display_id) = main_window::restore(cx);
-    // macOS:隐藏系统标题栏、内容顶到窗顶,traffic light 悬浮在侧栏上;
-    // Linux/Windows:标准系统标题栏(appears_transparent=false)。Windows
-    // 后端按此保留原生 caption(min/max/close、snap layouts、深色模式随
-    // 系统由 gpui 设 DWMWA_USE_IMMERSIVE_DARK_MODE),title 即窗名;
-    // GNOME Wayland 不给 SSD 时回落 CSD,见 window_decorations 注释。
-    // cfg! 而非 #[cfg]:两支在任一平台都参与类型检查,别让另一支只有 CI 见得到
-    let titlebar = if cfg!(target_os = "macos") {
-        TitlebarOptions {
-            title: None,
-            appears_transparent: true,
+    // 整窗全页统一自绘标题栏(用户 2026-11-20):系统标题栏与顶栏合并成一条。
+    // 全平台统一 appears_transparent:true——Windows 后端据此 hide_title_bar 收掉
+    // 原生 caption(WM_NCCALCSIZE),由 gpui-component TitleBar 自绘 min/max/close
+    // 与拖拽区,App 自管拖拽(app_owns_titlebar_drag)。这样所有页面共用一条全宽
+    // 自绘栏,不再有"系统 caption + 应用工具栏"两行。macOS 仍额外给 traffic
+    // light 留位(与 44px 净空垂直居中)。GNOME Wayland 不给 SSD 时回落 CSD,
+    // 见 window_decorations 注释。cfg! 而非 #[cfg]:两支在任一平台都参与类型检查。
+    let titlebar = TitlebarOptions {
+        title: None,
+        appears_transparent: true,
+        traffic_light_position: if cfg!(target_os = "macos") {
             // 44px Hindsight 顶部净空中垂直居中 13.5px traffic lights;界面缩放时随之挪位
-            traffic_light_position: Some(ui_zoom::traffic_lights(ui_zoom::MAIN_LIGHTS_TOP)),
-        }
-    } else {
-        TitlebarOptions {
-            title: Some("Hindsight".into()),
-            appears_transparent: false,
-            traffic_light_position: None,
-        }
+            Some(ui_zoom::traffic_lights(ui_zoom::MAIN_LIGHTS_TOP))
+        } else {
+            None
+        },
     };
     let handle = cx.open_window(
         WindowOptions {
@@ -84,9 +81,12 @@ fn open_main_window(cx: &mut App) -> anyhow::Result<WindowHandle<Root>> {
             // workbench 又按 Server 不挂 TitleBar,彻底没有关窗/拖拽面。
             // 请求 Client 后:Wayland 全家走 CSD(TitleBar 补位),X11 侧
             // gpui 探测 compositor 不支持 CSD 时仍自动回报 Server(WM 标题
-            // 栏照常、TitleBar 不挂),macOS/Windows 忽略此字段(Windows
-            // 后端不实现 request_decorations,runtime 恒报 Server)
+            // 栏照常、TitleBar 不挂)。macOS/Windows 忽略此字段,但自绘
+            // 标题栏不依赖它:appears_transparent:true 已让 Windows 收掉原生
+            // caption,workbench 按"自绘"判据(非 Decorations)挂全宽 TitleBar。
             window_decorations: Some(WindowDecorations::Client),
+            // 自绘标题栏自己处理拖拽/双击最大化,系统不要抢标题栏点击
+            app_owns_titlebar_drag: true,
             ..Default::default()
         },
         |window, cx| {

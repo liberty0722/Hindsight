@@ -4731,20 +4731,17 @@ impl Workbench {
         }
         let (bounds, display_id) =
             crate::main_window::centered_over_main(size(zpx(820.), zpx(600.)), cx);
-        let titlebar = if cfg!(target_os = "macos") {
-            TitlebarOptions {
-                title: None,
-                appears_transparent: true,
-                traffic_light_position: Some(crate::ui_zoom::traffic_lights(
-                    crate::ui_zoom::SETTINGS_LIGHTS_TOP,
-                )),
-            }
-        } else {
-            TitlebarOptions {
-                title: Some(t("Hindsight Settings").into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }
+        // 整窗全页统一自绘(用户 2026-11-20):设置窗口与主窗一致,全平台
+        // appears_transparent:true 隐藏原生 caption,由 settings.rs 的 TitleBar
+        // 自绘窗口按钮/拖拽。macOS 仍给 traffic light 留位。
+        let titlebar = TitlebarOptions {
+            title: None,
+            appears_transparent: true,
+            traffic_light_position: if cfg!(target_os = "macos") {
+                Some(crate::ui_zoom::traffic_lights(crate::ui_zoom::SETTINGS_LIGHTS_TOP))
+            } else {
+                None
+            },
         };
         let settings_workbench = workbench.clone();
         match cx.open_window(
@@ -4755,6 +4752,7 @@ impl Workbench {
                 display_id,
                 app_id: Some("hindsight-settings".into()),
                 window_decorations: Some(WindowDecorations::Client),
+                app_owns_titlebar_drag: true,
                 ..Default::default()
             },
             move |window, cx| {
@@ -7337,6 +7335,25 @@ impl Workbench {
 
     // ---------- 渲染 ----------
 
+    /// 整窗全页统一自绘标题栏(用户 2026-11-20):取代 Windows 原生 caption,
+    /// 挂在 root 顶部全宽、供非 Chat 页使用;gpui-component TitleBar 自绘
+    /// min/max/close(WindowsWindowControls)与拖拽区,关窗走 main_window::close
+    /// 与系统关闭请求同一策略。Chat 页由聊天工具栏兼任自绘栏(合成 1 栏),
+    /// 不挂这条独立栏。
+    fn window_titlebar(&self) -> impl IntoElement {
+        TitleBar::new()
+            .h(WINDOW_TITLEBAR_HEIGHT)
+            .child(
+                div()
+                    .text_size(FONT_CAPTION)
+                    .font_semibold()
+                    .child("Hindsight"),
+            )
+            .on_close_window(|_, window, cx| {
+                crate::main_window::close(window, cx);
+            })
+    }
+
     fn render_sidebar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
         // Memory 页标题换成 Memory:侧栏顶上就说明现在管的是什么,不另加模式标题行(用户 2026-09-21)
@@ -7423,29 +7440,14 @@ impl Workbench {
                 .into_any_element()
         });
 
-        // macOS 恒挂 TitleBar(traffic light 占位 + 拖拽区);Linux/Windows 按
-        // 运行时装饰状态:系统给了标题栏(Server)就不挂——TitleBar 的非 mac
-        // 实现无条件画 min/max/close 三按钮,会与系统标题栏成双套控制;系统
-        // 不给(GNOME Wayland 无 SSD 回落 Client)才挂,此时它是唯一的拖拽区
-        // 与窗口按钮(按钮图标 window-*.svg 在 assets 注册表,缺了就是隐形
-        // 热区)。Windows 走 appears_transparent=false 的原生 caption,装饰
-        // 恒报 Server,这里天然不挂。
-        let show_titlebar = cfg!(target_os = "macos")
-            || matches!(window.window_decorations(), Decorations::Client { .. });
+        // 整窗全页统一自绘(用户 2026-11-20):窗口栏已提到 root 顶部全宽,
+        // 侧栏不再挂 TitleBar(否则非 Chat 页会出现"侧栏顶一条 + 主体顶没有"
+        // 的错位双栏)。sidebar_title 仍是 44px 占位,维持右侧主体的垂直节奏。
         v_flex()
             .w(self.columns().0)
             .h_full()
             .flex_shrink_0()
             .bg(theme.sidebar)
-            // 压平 titlebar 靠 theme.rs 的 title_bar/title_bar_border token；主窗口
-            // 使用 44px 高度，与详情顶部行共享同一垂直节奏。
-            .when(show_titlebar, |this| {
-                this.child(TitleBar::new().h(WINDOW_TITLEBAR_HEIGHT).on_close_window(
-                    |_, window, cx| {
-                        crate::main_window::close(window, cx);
-                    },
-                ))
-            })
             .child(
                 sidebar_title(title, window)
                     .flex_shrink_0()
@@ -12336,7 +12338,7 @@ impl Render for Workbench {
         self.refresh_session_group_date(cx);
         self.restore_pending_list_selection(window, cx);
         let theme = cx.theme();
-        div()
+        v_flex()
             .id("workbench")
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -12385,9 +12387,18 @@ impl Render for Workbench {
             .size_full()
             .bg(theme.background)
             .text_color(theme.foreground)
+            // 整窗全页统一自绘(用户 2026-11-20):隐藏系统原生 caption 后,
+            // Chat 页由聊天工具栏兼任自绘标题栏(中间空白可拖拽 + 右端窗口
+            // 按钮,见 render_chat_header),合成 1 栏;其它页面没有那条工具栏,
+            // 挂一条全宽自绘 window_titlebar 提供拖拽/窗口控制。
+            .when(self.page != Page::Chat, |this| {
+                this.child(self.window_titlebar())
+            })
             .child(
                 h_flex()
-                    .size_full()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
                     // 改动面板的专注模式:侧栏与会话列都收起,详情占满窗口(并排对比要宽度)。
                     // B 方案决策 13(方案 A):Chat 页也不挂常驻侧栏,页面导航收进顶栏
                     // `[⋯]`,横向宽度让给聊天区与右功能区;其他页面侧栏照旧。

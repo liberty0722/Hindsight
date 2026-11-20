@@ -454,7 +454,10 @@ impl SettingsView {
 
     fn render_sidebar(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
+        // 整窗全页统一自绘(用户 2026-11-20):隐藏原生 caption 后,Windows
+        // 同样要挂自绘 TitleBar 提供关窗/拖拽面(不再只认 Decorations::Client)。
         let show_titlebar = cfg!(target_os = "macos")
+            || cfg!(target_os = "windows")
             || matches!(window.window_decorations(), Decorations::Client { .. });
 
         // 侧栏随界面缩放放大,窗口不够宽时给内容区让位(与主窗的两条栏同一条规则)
@@ -471,7 +474,14 @@ impl SettingsView {
             .border_r_1()
             .border_color(theme.sidebar_border)
             .when(show_titlebar, |this| {
-                this.child(TitleBar::new().h(SETTINGS_TITLEBAR_H))
+                this.child(
+                    TitleBar::new().h(SETTINGS_TITLEBAR_H).child(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .font_semibold()
+                            .child(t("Hindsight Settings")),
+                    ),
+                )
             })
             .child(
                 // 首字的字形中心压在红灯中心线上,与下面导航图标的中心同一条竖线
