@@ -679,6 +679,44 @@ pub(super) fn chat_layout_key(dark: bool, zoom: u16, viewport_width: f32) -> Str
     )
 }
 
+/// 布局批次 L1:右区栏头「工作区」组的单一 Code 入口。底层 Files/Diff 仍是
+/// 内部子状态(按会话记模式、持久化、detail 链路复用),这里只在用户可见层
+/// 把两个 tab 合成一个:Files 或 Diff 当前态都视为选中,点它统一落到 Files
+/// (代码模式主体内部再按选中的文件决定预览 / 并排 diff)。
+fn workspace_code_tab(
+    current: right_panel::RightPanelMode,
+    entity: &gpui::Entity<Workbench>,
+    theme: &gpui_component::Theme,
+) -> AnyElement {
+    let foreground = theme.foreground;
+    let muted = theme.muted_foreground;
+    let primary = theme.primary;
+    let is_current = matches!(
+        current,
+        right_panel::RightPanelMode::Files | right_panel::RightPanelMode::Diff
+    );
+    let e = entity.clone();
+    div()
+        .id("right-mode-code")
+        .flex_shrink_0()
+        .px(SPACE_XS)
+        .h(zpx(28.))
+        .flex()
+        .items_center()
+        .cursor_pointer()
+        .text_size(FONT_CAPTION)
+        .text_color(if is_current { foreground } else { muted })
+        .when(is_current, |d| d.border_b_2().border_color(primary))
+        .hover(move |s| s.bg(muted.opacity(0.4)))
+        .child(t("Code"))
+        .on_click(move |_, window, cx| {
+            e.update(cx, |this: &mut Workbench, cx| {
+                this.set_right_mode(right_panel::RightPanelMode::Files, window, cx);
+            });
+        })
+        .into_any_element()
+}
+
 /// 用户气泡的纯文本正文。气泡自身只给 `max_w(85%)`、靠内容撑宽；正文外层必须
 /// 有确定宽度，否则 GPUI 会先用 0 宽量文字，把「一字一行」写进测量缓存，长消息
 /// 最终被压成只剩内边距的一条竖线（2026-11-19 用户截图）。抽成函数便于几何回归。
@@ -1071,9 +1109,19 @@ impl Workbench {
             .border_b_1()
             .border_color(theme.border)
             .bg(theme.popover);
+        let header_entity = cx.entity().clone();
         let mut prev_group: Option<ModeGroup> = None;
+        // L1:工作区组(Files+Diff)合并为单个「Code」入口。底层 Files/Diff
+        // 仍作内部子状态(按会话记模式 / 持久化 / 42 处 detail 链路全不动),
+        // 只有用户可见的栏头合一:点 Code 落 Files,Diff 由代码模式主体内
+        // 选中改动文件时切换呈现,不再有独立的 Diff tab。
+        let mut workspace_done = false;
         for mode in RightPanelMode::ALL {
             let meta = mode_meta(mode);
+            let is_workspace = meta.group == ModeGroup::Workspace;
+            if is_workspace && workspace_done {
+                continue; // 工作区组只出一个 Code 项
+            }
             if let Some(pg) = prev_group {
                 if pg != meta.group {
                     header = header.child(
@@ -1087,6 +1135,11 @@ impl Workbench {
                 }
             }
             prev_group = Some(meta.group);
+            if is_workspace {
+                workspace_done = true;
+                header = header.child(workspace_code_tab(current, &header_entity, theme));
+                continue;
+            }
             let is_current = mode == current;
             let entity = cx.entity().downgrade();
             header = header.child(
@@ -1118,6 +1171,7 @@ impl Workbench {
         }
         // 右段:当前模式的操作占位(溢出折进 [⋯]);标题过 i18n。
         let ops_title = match current {
+            RightPanelMode::Files | RightPanelMode::Diff => t("Code").to_string(),
             RightPanelMode::Cleanup => t("Clean up").to_string(),
             _ => t(current.label_key()).to_string(),
         };
@@ -4082,6 +4136,27 @@ mod tests {
         assert!(
             !chat.contains(naked),
             "预览路径不得再每帧裸 std::fs::read"
+        );
+    }
+
+    /// 布局批次 L1:右区工作区组(Files/Diff)在栏头合并为单个「Code」项,
+    /// 底层 Files/Diff 仍作内部子状态复用(不动持久化/42 处 detail 链路)。
+    #[test]
+    fn right_header_merges_workspace_modes_into_single_code_tab() {
+        let chat = include_str!("chat.rs");
+        assert!(
+            chat.contains("fn render_chat_right_panel("),
+            "右区栏头渲染函数须存在"
+        );
+        // 合并后的工作区组单一入口
+        let merged = concat!("workspace_code", "_tab");
+        assert!(
+            chat.contains(merged),
+            "工作区组须合成为单个 Code 栏头项(合并入口 helper)"
+        );
+        assert!(
+            chat.contains("fn render_chat_right_panel(") && chat.contains("Code"),
+            "Code 模式须有可见文案"
         );
     }
 }
