@@ -2,8 +2,10 @@
 // 目录树按需展开、输入节点条、分组树聚合、资料库列表宽按窗口派生)。
 // 纯逻辑、不依赖 gpui,可确定性单测;阶段 3–9 已完成 GPUI 渲染接线。
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 
 use hindsight_core::chat::{ChatMessage, ChatRole};
 
@@ -399,12 +401,17 @@ impl OpenFilesByProject {
 
 /// 文件浏览模式的状态:展开过的目录(按「项目::相对目录」记,展开才读一次)、
 /// 目录内容缓存、按项目隔离的已打开文件标签、当前查看的文件。
+/// P1:preview_cache 按绝对路径缓存已解析的 fenced 文本,键命中且 mtime/len
+/// 未变就不再同步读盘(render_right_preview 每帧重建,原来每帧 fs::read)。
 #[derive(Debug, Default)]
 pub struct RightFilesState {
     expanded_dirs: HashSet<String>,
     dir_cache: HashMap<String, Vec<DirEntry>>,
     open_files: OpenFilesByProject,
     active_file: Option<String>,
+    /// 绝对路径 -> (mtime 秒, 字节数, ```text fenced 文本)。RefCell 让只读
+    /// render 也能填缓存(GPUI 渲染单线程)。
+    preview_cache: RefCell<HashMap<String, (u128, u64, String)>>,
 }
 
 impl RightFilesState {
@@ -461,6 +468,42 @@ impl RightFilesState {
     pub fn set_active(&mut self, path: &str) {
         self.active_file = Some(path.to_string());
     }
+
+    /// 只读文件的预览文本(已 ```text fence 包裹)。按绝对路径 + mtime + len
+    /// 缓存:render_right_preview 每帧调用,命中即返回缓存,不再同步读盘、不再
+    /// 每帧 UTF8/format。文件变更(mtime/len 任一不同)才重读。
+    /// 返回 None = 不存在 / 空 / 超过 256KB / 读取失败(由调用方显示占位)。
+    pub fn preview_text(&self, abs: &Path) -> Option<String> {
+        const MAX: u64 = 256 * 1024;
+        let meta = std::fs::metadata(abs).ok()?;
+        if !meta.is_file() || meta.len() == 0 || meta.len() > MAX {
+            return None;
+        }
+        let stamp = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as u128)
+            .unwrap_or(0);
+        let len = meta.len();
+        let key = abs.to_string_lossy().to_string();
+        if let Some((s, l, text)) = self.preview_cache.borrow().get(&key) {
+            if *s == stamp && *l == len {
+                return Some(text.clone());
+            }
+        }
+        let bytes = std::fs::read(abs).ok()?;
+        if bytes.is_empty() || bytes.len() as u64 > MAX {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let fenced = format!("```text\n{}\n```", text);
+        self.preview_cache
+            .borrow_mut()
+            .insert(key, (stamp, len, fenced.clone()));
+        Some(fenced)
+    }
+
 
     fn dir_key(project: &str, rel: &str) -> String {
         format!("{}::{}", project, rel)
@@ -902,5 +945,32 @@ mod tests {
         // 中间宽度单调不减
         let mid = list_width_for_viewport(1060.0);
         assert!(mid >= w940 && mid <= w1180, "中间宽度须落在两档之间");
+    }
+
+    /// 性能批次 P1:preview_text 按 (mtime,len) 缓存,同一文件二次调用命中
+    /// 不重算;文件内容+长度变化后重读得到新文本;空/超大/缺失返回 None。
+    #[test]
+    fn preview_text_caches_by_mtime_len_and_reloads_on_change() {
+        let dir = std::env::temp_dir().join(format!("hs_preview_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("a.txt");
+        fs::write(&path, b"first").unwrap();
+        let state = RightFilesState::new();
+        let a = state.preview_text(&path).expect("文件应可预览");
+        assert!(a.contains("first"), "应包 fenced 文本 first");
+        // 改内容(长度变化)+ 刷新 mtime
+        fs::write(&path, b"second-longer").unwrap();
+        let b = state.preview_text(&path).expect("变更后仍可预览");
+        assert!(b.contains("second-longer"), "长度变化须重读,拿到新文本");
+        assert!(!b.contains("first"), "不得返回旧缓存");
+        // 超大 / 空 / 不存在
+        let big = dir.join("big.bin");
+        fs::write(&big, vec![0u8; 256 * 1024 + 1]).unwrap();
+        assert!(state.preview_text(&big).is_none(), "超 256KB 不可预览");
+        let empty = dir.join("empty.txt");
+        fs::write(&empty, b"").unwrap();
+        assert!(state.preview_text(&empty).is_none(), "空文件不可预览");
+        assert!(state.preview_text(&dir.join("nope.txt")).is_none(), "缺失不可预览");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

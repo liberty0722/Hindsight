@@ -1393,30 +1393,29 @@ impl Workbench {
         let body = match self.right_files.active_file() {
             Some(rel) => {
                 let abs = std::path::Path::new(project).join(rel);
-                let bytes = std::fs::read(&abs).unwrap_or_default();
-                if bytes.is_empty() || bytes.len() > 256 * 1024 {
-                    self.right_files_empty(
+                // P1:走 (path,mtime,len) 文本缓存,命中即复用,不再每帧同步读盘。
+                match self.right_files.preview_text(&abs) {
+                    Some(fenced) => {
+                        let themed_id: SharedString = format!(
+                            "right-preview-{}",
+                            if theme.mode.is_dark() { "dark" } else { "light" }
+                        )
+                        .into();
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .w_full()
+                            .overflow_y_scrollbar()
+                            .child(TextView::markdown(themed_id, fenced).selectable(true))
+                            .into_any_element()
+                    }
+                    None => self.right_files_empty(
                         cx,
                         "right-files-preview-empty",
                         t("Select a file to preview"),
                         t("Can't read this file here: missing, too large, or not text"),
-                    )
-                } else {
-                    let text = String::from_utf8_lossy(&bytes).into_owned();
-                    let fenced = format!("```text\n{}\n```", text);
-                    let themed_id: SharedString = format!(
-                        "right-preview-{}",
-                        if theme.mode.is_dark() { "dark" } else { "light" }
-                    )
-                    .into();
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .min_w_0()
-                        .w_full()
-                        .overflow_y_scrollbar()
-                        .child(TextView::markdown(themed_id, fenced).selectable(true))
-                        .into_any_element()
+                    ),
                 }
             }
             None => self.right_files_empty(
@@ -4060,6 +4059,29 @@ mod tests {
         assert!(
             !chat.contains(old_scrollbar),
             "消息容器不得再挂 ScrollHandle 滚动条(已切 ListState 体系)"
+        );
+    }
+
+    /// 性能批次 P1:右区文件预览不得每帧同步读盘。render_right_preview 每次
+    /// notify(鼠标移动/流式/hover/切标签)都会重建,裸 std::fs::read + UTF8 +
+    /// fenced 包装必须换成按 (path,mtime,len) 命中的文本缓存。
+    #[test]
+    fn right_preview_text_is_cached_not_read_every_frame() {
+        let chat = include_str!("chat.rs");
+        let rp = include_str!("right_panel.rs");
+        assert!(
+            chat.contains("preview_text("),
+            "render_right_preview 须走 RightFilesState 的缓存文本访问器"
+        );
+        assert!(
+            rp.contains("preview_cache"),
+            "RightFilesState 须有预览文本缓存字段"
+        );
+        // 裸 fs::read 不应再出现在 chat.rs 的预览路径里
+        let naked = concat!("let bytes = std::fs::read", "(&abs)");
+        assert!(
+            !chat.contains(naked),
+            "预览路径不得再每帧裸 std::fs::read"
         );
     }
 }
