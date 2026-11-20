@@ -1279,7 +1279,8 @@ impl Workbench {
             );
         }
         let tree = self.render_right_tree(cx, &project.path);
-        let panel = self.render_changes_panel(cx);
+        let diff = self.render_code_diff(cx);
+        let toolbar = self.render_code_toolbar(cx);
         h_flex()
             .id("right-code-body")
             .flex_1()
@@ -1299,14 +1300,127 @@ impl Workbench {
                     .child(tree),
             )
             .child(
-                v_flex()
+                // 右半:精简并排 diff 占满,底部叠一条图 1 式浮动胶囊工具条。
+                div()
                     .id("right-code-diff")
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .h_full()
-                    .child(panel),
+                    .child(diff)
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom(zpx(16.))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(toolbar),
+                    ),
             )
+            .into_any_element()
+    }
+
+    /// 布局批次 L3b:图 1 式底部浮动胶囊工具条,叠在代码模式右半底部。
+    /// 只读回看工具没有编辑能力,故「保存 / 撤销」做禁用占位(照搬图 1
+    /// 的视觉);`↑ 第 N/M 处改动 ↓` 复用 jump_change,`< 文件 i/n >`
+    /// 复用 code_step_file,「并排 / 内联」复用 code_toggle_layout。
+    fn render_code_toolbar(&self, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let (file_cur, file_total, change_cur, change_total, side) =
+            self.code_toolbar_state();
+        let ghost = theme.muted.opacity(0.45);
+        let sep = || {
+            div()
+                .w(px(1.))
+                .h(zpx(14.))
+                .flex_shrink_0()
+                .bg(theme.border)
+                .into_any_element()
+        };
+        let nav_btn = |id: &'static str, label: SharedString, forward: bool| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .rounded(RADIUS_BUTTON)
+                .label(label)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.jump_change(forward, window, cx);
+                }))
+                .into_any_element()
+        };
+        let file_btn = |id: &'static str, label: SharedString, delta: isize| {
+            Button::new(id)
+                .ghost()
+                .small()
+                .rounded(RADIUS_BUTTON)
+                .label(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.code_step_file(delta, cx);
+                }))
+                .into_any_element()
+        };
+        let layout_label = if side { t("Side by side") } else { t("Inline") };
+        h_flex()
+            .id("code-toolbar")
+            .flex_shrink_0()
+            .items_center()
+            .gap(SPACE_XS)
+            .px(SPACE_SM)
+            .py(px(4.))
+            .rounded(zpx(20.))
+            .bg(theme.popover)
+            .border_1()
+            .border_color(theme.border)
+            .shadow(vec![gpui::BoxShadow {
+                offset: gpui::point(px(0.), px(2.)),
+                blur_radius: px(10.),
+                spread_radius: px(0.),
+                color: theme.muted.opacity(0.35),
+                inset: false,
+            }])
+            .child(
+                div()
+                    .text_size(FONT_LABEL)
+                    .text_color(ghost)
+                    .child(t("Save")),
+            )
+            .child(
+                div()
+                    .text_size(FONT_LABEL)
+                    .text_color(ghost)
+                    .child(t("Undo")),
+            )
+            .child(sep())
+            .child(
+                Button::new("code-layout-toggle")
+                    .ghost()
+                    .small()
+                    .rounded(RADIUS_BUTTON)
+                    .label(layout_label)
+                    .on_click(cx.listener(|this, _, _, cx| this.code_toggle_layout(cx)))
+                    .into_any_element(),
+            )
+            .child(sep())
+            .child(
+                div()
+                    .text_size(FONT_LABEL)
+                    .text_color(theme.muted_foreground)
+                    .child(crate::tf!("{}/{}", change_cur, change_total)),
+            )
+            .child(nav_btn("code-nav-prev", t("↑").into(), false))
+            .child(nav_btn("code-nav-next", t("↓").into(), true))
+            .child(sep())
+            .child(file_btn("code-file-prev", t("<").into(), -1))
+            .child(
+                div()
+                    .text_size(FONT_LABEL)
+                    .text_color(theme.muted_foreground)
+                    .child(crate::tf!("{} {}/{}", t("File"), file_cur, file_total)),
+            )
+            .child(file_btn("code-file-next", t(">").into(), 1))
             .into_any_element()
     }
 
@@ -4279,6 +4393,38 @@ mod tests {
         assert!(
             cv.contains(sync) && cv.contains(merged),
             "补选中须复用 sync_selected + ensure_merged"
+        );
+    }
+
+    /// 布局批次 L3b:图 1 形态——代码模式右半改为精简并排 diff(不含改动
+    /// 面板自带的左列表/筛选条),并在右半底部叠一条浮动胶囊工具条:
+    /// 上/下切改动、< 文件 N/M > 切文件、并排/内联切换、保存/撤销只读禁用态。
+    #[test]
+    fn l3b_code_diff_view_and_floating_toolbar() {
+        let chat = include_str!("chat.rs");
+        let cv = include_str!("changes_view.rs");
+        let diff_view = concat!("render_code_diff", "(");
+        assert!(
+            cv.contains("fn render_code_diff"),
+            "changes_view.rs 须定义精简并排视图 render_code_diff"
+        );
+        assert!(
+            chat.contains(diff_view),
+            "render_code_body 的 Diff 子态右半须调 render_code_diff(而非整块改动面板)"
+        );
+        let toolbar = concat!("render_code_toolbar", "(");
+        assert!(
+            chat.contains("fn render_code_toolbar") && chat.contains(toolbar),
+            "代码模式须有底部浮动胶囊 render_code_toolbar"
+        );
+        // 浮动胶囊的几组导航:切改动、切文件、并排/内联
+        assert!(
+            chat.contains("code-nav-prev") && chat.contains("code-nav-next"),
+            "浮动胶囊须有上/下一处改动导航"
+        );
+        assert!(
+            chat.contains("code-file-prev") && chat.contains("code-file-next"),
+            "浮动胶囊须有 < 文件 N/M > 切换"
         );
     }
 }

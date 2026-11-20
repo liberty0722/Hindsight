@@ -805,6 +805,164 @@ impl Workbench {
         )
     }
 
+    /// 布局批次 L3b:给代码模式浮动胶囊供数——(当前文件序号 1-based,
+    /// 文件总数, 当前改动块序号 1-based, 改动块总数, 是否并排)。
+    pub(super) fn code_toolbar_state(&self) -> (usize, usize, usize, usize, bool) {
+        let Some(detail) = &self.detail else {
+            return (0, 0, 0, 0, true);
+        };
+        let p = &detail.changes;
+        let n = p.files.len();
+        let file_cur = if n == 0 { 0 } else { p.selected.min(n - 1) + 1 };
+        let change_total = p.change_anchors.borrow().len();
+        let change_cur = p.change_cursor.map(|c| c + 1).unwrap_or(0);
+        // 只有 MergedView::Full 才真能左右并排;新文件 / 会话后又被改过的
+        // 片段合并(Snippets)只能内联,胶囊文案须如实反映渲染形态。
+        let can_full = matches!(
+            p.merged.get(&p.selected).map(|v| v.as_ref()),
+            Some(MergedView::Full { .. })
+        );
+        let side = p.layout == DiffLayout::SideBySide && can_full;
+        (file_cur, n, change_cur, change_total, side)
+    }
+
+    /// 布局批次 L3b:代码模式浮动胶囊「< 文件 N/M >」切文件。按当前 selected
+    /// 增减一枚,重设 sel_key 并补 MergedView,复用既有选中/缓存链路。
+    pub(super) fn code_step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let Some(detail) = &mut self.detail else { return; };
+        let n = detail.changes.files.len();
+        if n == 0 { return; }
+        let cur = detail.changes.selected.min(n - 1) as isize;
+        let next = (cur + delta).rem_euclid(n as isize) as usize;
+        let root = detail.meta.project_path.clone();
+        let key = changes::path_key(&detail.changes.files[next].path, &root);
+        detail.changes.sel_key = Some(key);
+        detail.changes.diff_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        detail.changes.change_cursor = None;
+        sync_selected(detail);
+        ensure_merged(detail);
+        ensure_read(detail);
+        cx.notify();
+    }
+
+    /// 布局批次 L3b:代码模式浮动胶囊「并排 / 内联」切换。
+    pub(super) fn code_toggle_layout(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = &mut self.detail else { return; };
+        detail.changes.layout = match detail.changes.layout {
+            DiffLayout::Inline => DiffLayout::SideBySide,
+            DiffLayout::SideBySide => DiffLayout::Inline,
+        };
+        cx.notify();
+    }
+
+    /// 布局批次 L3b:代码模式 Diff 子态的精简并排主体。与详情页整块
+    /// render_changes_panel 不同,这里不含筛选条与自带左改动列表(左树由
+    /// render_code_body 提供),只画「文件头 + 并排/内联 diff + 滚动容器」,
+    /// 呈图 1 的「单左树 + 右并排」两栏形态。改动导航移到浮动胶囊。
+    pub(super) fn render_code_diff(&self, cx: &Context<Self>) -> AnyElement {
+        let Some(detail) = &self.detail else {
+            return div().into_any_element();
+        };
+        let theme = cx.theme();
+        let panel = &detail.changes;
+        let files = panel.files.clone();
+        let selected = panel.selected.min(files.len().saturating_sub(1));
+        let Some(file) = files.get(selected) else {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .items_center()
+                .justify_center()
+                .child(t("Select a file to see its diff"))
+                .into_any_element();
+        };
+        let merged = (!panel.per_edit)
+            .then(|| panel.merged.get(&selected).cloned())
+            .flatten();
+        let (added, removed) = match &merged {
+            Some(view) => view.totals(),
+            None => (file.added, file.removed),
+        };
+        let (dir, name) = split_path(&file.path);
+        let can_full = matches!(merged.as_deref(), Some(MergedView::Full { .. }));
+        let side_by_side = !panel.per_edit
+            && can_full
+            && panel.layout == DiffLayout::SideBySide;
+
+        let mut header = h_flex()
+            .w_full()
+            .min_w_0()
+            .flex_shrink_0()
+            .items_center()
+            .gap(SPACE_SM)
+            .px(SPACE_LG)
+            .py(SPACE_SM)
+            .border_b_1()
+            .border_color(theme.border);
+        header = header
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(theme.mono_font_family.clone())
+                    .text_size(FONT_CAPTION)
+                    .font_medium()
+                    .text_color(theme.foreground)
+                    .child(name.to_string()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(FONT_LABEL)
+                    .text_color(theme.muted_foreground)
+                    .child(dir.to_string()),
+            )
+            .when(file.created, |d| d.child(pill(t("New file"), theme)))
+            .when(file.deleted, |d| d.child(pill(t("Deleted"), theme)))
+            .child(div().flex_1())
+            .child(stat_badge(added, removed, theme));
+
+        // 渲染 body 的同时由 new_change_anchor 登记改动块锚点,供浮动胶囊的
+        // 上一处/下一处(jump_change)定位。
+        panel.change_anchors.borrow_mut().clear();
+        let mut body: Vec<AnyElement> = Vec::new();
+        if let Some(view) = merged {
+            if side_by_side {
+                body.push(self.side_by_side_body(&view, cx));
+            } else {
+                body.push(self.merged_body(&view, file, cx));
+            }
+        }
+
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .child(header)
+            .child(
+                v_flex()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .id("code-diff")
+                            .size_full()
+                            .p(SPACE_LG)
+                            .gap(SPACE_LG)
+                            .overflow_scroll()
+                            .track_scroll(&panel.diff_scroll)
+                            .children(body),
+                    )
+                    .vertical_scrollbar(&panel.diff_scroll)
+                    .horizontal_scrollbar(&panel.diff_scroll),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_changes_panel(&self, cx: &Context<Self>) -> AnyElement {
         let Some(detail) = &self.detail else {
             return div().into_any_element();
@@ -1584,7 +1742,7 @@ impl Workbench {
     }
 
     /// 上一处 / 下一处改动:从游标出发滚动到相邻的改动块
-    fn jump_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn jump_change(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(detail) = &mut self.detail else {
             return;
         };
