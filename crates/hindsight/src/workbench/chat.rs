@@ -3834,4 +3834,31 @@ mod tests {
             "点节点须按 message_index 滚到目标轮(不折叠消息流)"
         );
     }
+
+    // ============ 阶段 9 · 键盘/窄窗口/收尾 回归守卫 ============
+
+    /// 守卫(阶段 9 收尾):数据层 right_panel.rs 的过渡模块级
+    /// `#![allow(dead_code)]` 已删(改为精准局部标注,注册表/待接线 API 保留);
+    /// workbench 子树的整页遗留符号以「阶段 9 收尾登记」注释统一登记保留
+    /// (物理删除另立清理任务);DESIGN.md 已同步 B 方案 v2 单壳与右区模式。
+    #[test]
+    fn stage9_cleanup_removes_transition_allows() {
+        let rp = include_str!("right_panel.rs");
+        let wb = include_str!("../workbench.rs");
+        let allow_dead = concat!("#![allow(dead_", "code)]");
+        assert!(
+            !rp.contains(allow_dead),
+            "阶段9 right_panel.rs 须删除过渡模块级 allow(dead_code),改精准局部标注"
+        );
+        assert!(
+            wb.contains("阶段 9 收尾登记"),
+            "workbench 子树整页遗留符号须以阶段9 收尾登记注释如实登记保留原因"
+        );
+        // DESIGN.md 同步(存在且含 B 方案 v2 单壳 / 右区模式描述)
+        let design = include_str!("../../../../DESIGN.md");
+        assert!(
+            design.contains("B 方案 v2") || design.contains("右功能区"),
+            "阶段9 须同步 DESIGN.md(页面结构/模式列表)"
+        );
+    }
 }

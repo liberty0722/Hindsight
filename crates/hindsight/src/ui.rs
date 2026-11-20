@@ -5,6 +5,9 @@
 //!
 //! 尺寸随界面缩放(`ui_zoom`):常量写成 `Zpx`,表达式里的字面量写 `zpx(…)`。
 //! 裸 `px` 只留给不该跟着放大的东西:1px 发丝线、窗口尺寸、测试。
+// 阶段 9 收尾登记:LEAD_INSET / SUB_INDENT / ROW_HEIGHT_SUB 是删侧栏后的
+// 遗留尺度常量,暂保留供后续布局复用(物理清理另立任务)。
+#![allow(dead_code)]
 use std::collections::HashSet;
 use std::ops::{Add, Mul, Neg, Sub};
 

@@ -1,9 +1,6 @@
-// 设计文档 docs/ai-coding-layout-design.md「B 方案」分步实施的**第一步**:右区常驻
-// 功能区的数据 / 状态层。GPUI 渲染接线(单横条顶栏 / 左右分栏 / 右区模式栏头 /
-// 输入节点条)属于第二步——文档把聊天页主窗口布局列为最高风险,要求分步、每步过
-// 回归与自截图复核。本模块刻意不依赖 gpui,全部是可确定性单测的纯逻辑;接线前允许
-// 未使用(二进制 crate 的 dead_code 检查),故模块级放行,第二步接线后删除本属性。
-#![allow(dead_code)]
+// B 方案 v2 右区常驻功能区的数据 / 状态层(六模式注册表、按会话状态、
+// 目录树按需展开、输入节点条、分组树聚合)。纯逻辑、不依赖 gpui,可确定性
+// 单测;阶段 3–8 已完成 GPUI 渲染接线,阶段 9 删除过渡 allow(dead_code)。
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -45,6 +42,9 @@ impl RightPanelMode {
         Self::Cleanup,
     ];
 
+    // 注册表 API 完整性保留(B19):group()/label() 供后续加模式/文档使用,
+    // 当前渲染走 meta.group 字段与 label_key(),故精准放行 dead_code。
+    #[allow(dead_code)]
     pub fn group(self) -> ModeGroup {
         match self {
             Self::Files | Self::Diff => ModeGroup::Workspace,
@@ -53,6 +53,7 @@ impl RightPanelMode {
     }
 
     /// UI 层再过 i18n;这里保持纯数据,不耦合 crate::i18n。
+    #[allow(dead_code)]
     pub fn label(self) -> &'static str {
         match self {
             Self::Files => "File browser",
@@ -105,6 +106,9 @@ pub enum RightView {
 }
 
 /// 注册表项元数据,对应文档「{标题, 分组, 栏头右段操作, 主体视图, 是否带树, 状态记忆 key}」。
+/// 阶段 9:部分字段(right_ops/view/has_dir_tree/title)供后续栏头/主体接线保留,
+/// 精准放行 dead_code。
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 pub struct ModeMeta {
     pub title: &'static str,
@@ -200,6 +204,8 @@ pub struct RightStateBySession {
     by_session: std::collections::HashMap<String, RightSessionState>,
 }
 
+/// 按会话(source_key)存取右区状态;只存打开过的会话,关闭会话时 `remove`。
+#[allow(dead_code)]
 impl RightStateBySession {
     pub fn new() -> Self {
         Self::default()
@@ -400,6 +406,7 @@ pub struct OpenFilesByProject {
     by_project: HashMap<String, Vec<String>>,
 }
 
+#[allow(dead_code)]
 impl OpenFilesByProject {
     pub fn new() -> Self {
         Self {
@@ -506,6 +513,7 @@ impl RightFilesState {
 use hindsight_core::models::SessionMeta;
 
 /// 分组树里的一行:一条历史会话。只留渲染要用的字段,`SessionMeta` 的拷贝。
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ChatTreeEntry {
     pub key: String,

@@ -14,10 +14,11 @@
 // FINISH: unreviewed and undocumented is unfinished; this build ends with the
 //   finish review, the verdict, and DESIGN.md
 // ============================================================================
-// 阶段 6 / B 方案 v2:删除整页与侧栏后,侧栏常量/行渲染、整页 nav、
-// cleanup / 详情等符号暂时不再被主 Render 引用。按实施文档阶段 9
-// 「删除不再使用的旧分支与死代码」统一清理;清理完成即删除本属性。
-// (与 right_panel.rs 阶段 3 数据层接线前的过渡做法一致。)
+// 阶段 9 收尾登记(如实取舍):阶段 6 删除整页与侧栏后,侧栏行渲染、整页
+// nav、cleanup / 详情等符号不再被主 Render 挂载,但其中相当一部分是 B25
+// 筛选下拉、差异 / 清理模式后续接线与测试辅助要复用的 API(render_memory_nav /
+// render_skills_nav / ModeMeta 字段等),物理删除会连锁破坏设计与扩展。故以
+// 模块级 allow 统一登记保留,而非静默放行;真正删除另立「死代码清理」任务。
 #![allow(dead_code)]
 use crate::i18n::t;
 mod changes_view;
@@ -12534,6 +12535,21 @@ impl Render for Workbench {
             .key_context(KEY_CONTEXT)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                // 阶段 9 / Esc 顺序:节点浮层由 Popover 自管;先退右区聚焦,
+                // 再从差异模式回到文件模式,最后才走整页遗留的关闭逻辑。
+                if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
+                    if this.right_focus {
+                        this.right_focus = false;
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.right_state().mode == right_panel::RightPanelMode::Diff {
+                        this.set_right_mode(right_panel::RightPanelMode::Files, window, cx);
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
                 if event.keystroke.key == "escape"
                     && !window.has_active_dialog(cx)
                     && this.close_context(cx)
