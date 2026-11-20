@@ -3270,6 +3270,25 @@ mod detail_selection_tests {
         );
     }
 
+    /// 性能守卫(2026-11-20 用户报「启动就慢/整体卡」):dev 主 crate 的
+    /// opt-level 须 >=2(GPUI 每帧布局/文本测量在主 crate,1 档不够),
+    /// release 须开 thin LTO + strip。源码级契约,防调优被回退。
+    #[test]
+    fn cargo_profiles_keep_ui_optimizations() {
+        let toml = include_str!("../../../Cargo.toml");
+        let dev = toml.split("[profile.dev]").nth(1).unwrap_or("");
+        let dev_main = dev.split("[profile.dev.package.\"*\"]").next().unwrap_or("");
+        assert!(
+            dev_main.contains("opt-level = 2"),
+            "dev 主 crate 须 opt-level = 2(否则 UI 帧率回退)"
+        );
+        let release = toml.split("[profile.release]").nth(1).unwrap_or("");
+        assert!(
+            release.contains("lto = \"thin\"") && release.contains("strip = true"),
+            "release 须开 thin LTO + strip"
+        );
+    }
+
     /// 无头几何回归:真实 chat_column_with_drawer(无抽屉)三段容器,两帧 draw
     /// 后量出 header / 消息区 / 输入区三块 bounds。断言三者垂直顺序正确、互不
     /// 重叠、消息区有确定高度、输入行贴底。这是阶段 2/3 重排前的安全基线。

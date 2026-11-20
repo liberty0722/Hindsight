@@ -24,8 +24,17 @@ base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
 
 [profile.dev]
-# gpui 依赖树巨大,dev 依赖开优化让 UI 不卡
-opt-level = 1
+# gpui 依赖树巨大,dev 依赖开优化让 UI 不卡。主 crate(hindsight*)自己的
+# render 布局计算与文本测量同样吃 CPU:opt-level 1→2 让每帧更快。
+# 增量编译友好优先:这里不降 codegen-units、不开 LTO——那会让改一行重编
+# 明显变慢,dev 迭代得不偿失。第三方依赖维持 2 档。
+opt-level = 2
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
