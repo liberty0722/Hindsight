@@ -37,6 +37,12 @@ const CONN_PREF: &str = "chat_connection.json";
 const SESSIONS_PREF: &str = "chat_sessions.json";
 const MODELS_PREF: &str = "chat_models.json";
 
+/// 面包屑分组树:每个项目组默认只展示的会话条数,超出的折叠到「展开更多 (N)」。
+/// 与图 1g 参考一致——每组 5 条,多于 5 条给展开更多,避免弹出层里一个项目刷屏。
+const TREE_GROUP_PAGE: usize = 5;
+/// 分组树弹出层最大高度(随界面缩放)。旧值 420 偏矮、看会话要翻很久(用户 2026-11-20)。
+const TREE_POPOVER_H: Zpx = Zpx(560.);
+
 /// 持久化的模型库:用户自定义档位 + 网关 `/v1/models` 刷新得到的档位 +
 /// 是否启用「自动发现本机 agent CLI 模型」。
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -141,6 +147,9 @@ pub(super) struct ChatState {
     tree_loading: bool,
     /// 上次查询对应的 agent;切 agent 后需重新懒加载(决策 1 联动)
     tree_agent: Option<AgentId>,
+    /// 面包屑分组树里已点「展开更多」的项目组(按 project_path 记)。
+    /// 缺省=只列前 TREE_GROUP_PAGE(5) 条;点开后该组显示全量。
+    tree_expanded_groups: HashSet<String>,
 }
 
 /// 发现下拉模型:优先用 CodeBuddy CLI 的 /model 列表(分「接入内网官方 /
@@ -216,6 +225,7 @@ impl ChatState {
             tree_sessions: Vec::new(),
             tree_loading: false,
             tree_agent: None,
+            tree_expanded_groups: HashSet::new(),
         }
     }
 
@@ -1084,7 +1094,7 @@ impl Workbench {
         let mut col = v_flex()
             .id("chat-tree-body")
             .w(px(320.))
-            .max_h(px(420.))
+            .max_h(TREE_POPOVER_H)
             .min_h_0()
             .overflow_y_scroll()
             .p(SPACE_SM)
@@ -1149,7 +1159,16 @@ impl Workbench {
             if collapsed {
                 continue;
             }
-            for e in g.entries {
+            // 每项目组默认只列前 TREE_GROUP_PAGE(5) 条;点「展开更多」后该组
+            // 显示全量(状态按 group path 记在 chat.tree_expanded_groups)。
+            let expanded_more = self.chat.tree_expanded_groups.contains(&g.path);
+            let truncated = count > TREE_GROUP_PAGE && !expanded_more;
+            let visible_entries: Vec<&right_panel::ChatTreeEntry> = if truncated {
+                g.entries.iter().take(TREE_GROUP_PAGE).collect()
+            } else {
+                g.entries.iter().collect()
+            };
+            for e in visible_entries {
                 let is_active = !active_key.is_empty() && e.key == active_key;
                 let key = e.key.clone();
                 let title = if e.title.is_empty() {
@@ -1191,6 +1210,36 @@ impl Workbench {
                     })
                     .into_any_element();
                 col = col.child(row);
+            }
+            if truncated {
+                // 超出 5 条:底部「展开更多 (剩余数)」,点开后该组显示全量。
+                let remaining = count - TREE_GROUP_PAGE;
+                let more_label: SharedString =
+                    format!("{} ({})", t("Show more"), remaining).into();
+                let more_path = g.path.clone();
+                let more_e = entity.clone();
+                let more_row = h_flex()
+                    .id(SharedString::from(format!("chat-tree-more-{}", g.path)))
+                    .w_full()
+                    .px(SPACE_LG)
+                    .py(SPACE_XS)
+                    .items_center()
+                    .hover(|s| s.bg(theme.muted.opacity(0.3)))
+                    .rounded(px(4.))
+                    .child(
+                        div()
+                            .text_size(FONT_CAPTION)
+                            .text_color(muted)
+                            .child(more_label),
+                    )
+                    .on_click(move |_, _window, cx| {
+                        more_e.update(cx, |this: &mut Workbench, cx| {
+                            this.chat.tree_expanded_groups.insert(more_path.clone());
+                            cx.notify();
+                        });
+                    })
+                    .into_any_element();
+                col = col.child(more_row);
             }
         }
         col.into_any_element()
@@ -2675,6 +2724,56 @@ mod tests {
         assert!(
             settings.contains("cfg!(target_os = \"windows\")"),
             "设置窗口 show_titlebar 须含 Windows 分支(隐藏原生 caption 后仍有关窗/拖拽面)"
+        );
+    }
+
+    /// 守卫(用户 2026-11-20:分组树默认展开 / 每项目最多 5 条 / 展开更多 / 弹出层加高):
+    /// 面包屑分组树弹出层每个项目组默认展开、只列前 5 条会话;超出 5 条时底部
+    /// 有「展开更多 (剩余数)」按钮,点开后该组显示全量;弹出层高度调到能少翻滚。
+    /// 用 concat! 拆敏感串避免 include_str! 自指让 !contains 恒假。
+    #[test]
+    fn breadcrumb_tree_default_expanded_five_per_group() {
+        let chat = include_str!("chat.rs");
+        // ①每项目组 5 条封顶常量 + take(5) 截断渲染
+        assert!(
+            chat.contains("TREE_GROUP_PAGE"),
+            "分组树须有每项目 5 条封顶常量 TREE_GROUP_PAGE"
+        );
+        let take5 = concat!("entries.iter().take", "(TREE_GROUP_PAGE");
+        assert!(
+            chat.contains(take5),
+            "每组会话渲染须 take(TREE_GROUP_PAGE) 只列前 5 条"
+        );
+        // ②「展开更多 (剩余数)」按钮:count - 5 计算剩余条数
+        let show_more = concat!("Show ", "more");
+        assert!(
+            chat.contains(show_more),
+            "超出 5 条的组须有「展开更多」按钮(Show more)"
+        );
+        assert!(
+            chat.contains("count - TREE_GROUP_PAGE"),
+            "展开更多须显示剩余条数(count - TREE_GROUP_PAGE)"
+        );
+        // ③per-group 展开更多状态(按项目路径记,点开才全量)
+        let expanded = concat!("tree_expanded", "_groups");
+        assert!(
+            chat.contains(expanded),
+            "须有按组记忆的「展开更多」状态字段 tree_expanded_groups"
+        );
+        // ④弹出层加高:不再是旧的 420
+        assert!(
+            chat.contains("TREE_POPOVER_H"),
+            "弹出层高度须用 TREE_POPOVER_H 常量(已加高,不再写死 420)"
+        );
+        let old_h = concat!(".max_h(px(420.", "))");
+        assert!(
+            !chat.contains(old_h),
+            "分组树弹出层不得再用旧的 420px 矮高度"
+        );
+        // ⑤默认展开:折叠判据缺省仍是 false(展开),且不被改成 true
+        assert!(
+            chat.contains("unwrap_or(false)"),
+            "分组树折叠态缺省须仍是 false(默认展开)"
         );
     }
 }
