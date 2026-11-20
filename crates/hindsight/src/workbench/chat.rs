@@ -2260,7 +2260,16 @@ impl Workbench {
             .child(crumb)
             // 空白占位兼任窗口拖拽区:只让空白处可拖窗,不盖住两侧按钮——
             // 整行挂 Drag 会回 HTCAPTION 吞掉里面所有按钮点击(踩坑 #65)。
-            .child(div().flex_1().window_control_area(WindowControlArea::Drag))
+            // flex_1 只给宽度:父容器 items_center() 按内容定高,空 div 不给
+            // 显式 .h(...) 会塌成 0 高、整片空白没有拖拽热区(用户 2026-11-20
+            // 报「顶栏中间空白拖不动」)。给到与窗口按钮同高的 28px。
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h(zpx(28.))
+                    .window_control_area(WindowControlArea::Drag),
+            )
             .children(self.render_chat_project_controls(cx))
             .child(
                 Button::new("chat-settings")
@@ -3885,6 +3894,30 @@ mod tests {
         assert!(
             wb.contains(env_mode),
             "须有 HINDSIGHT_RIGHT_MODE 验证入口(940/1180 逐模式真机复核)"
+        );
+    }
+
+    /// 守卫(用户 2026-11-20 报「顶栏中间空白拖不动」):自绘标题栏的中间
+    /// 空白拖拽区 `flex_1().window_control_area(Drag)` 必须带显式高度。
+    /// 父容器 `items_center()` 按内容定高,空 div 的 flex_1 只给宽度,
+    /// 不给 .h_full()/ .h(...) 会塌成 0 高 → Windows 命中测试找不到 HTCAPTION
+    /// 热区、整片空白拖不动(右侧按钮有 h 故仍能点,恰好印证高度缺失)。
+    #[test]
+    fn chat_toolbar_drag_spacer_has_explicit_height() {
+        let chat = include_str!("chat.rs");
+        let marker = concat!("window_control_area(WindowControlArea::", "Drag)");
+        let at = chat
+            .find(&marker)
+            .expect("顶栏中间空白须挂 window_control_area(Drag)");
+        // 取该调用前一段链式文本(源码会把链式方法折成多行)
+        let seg = &chat[at.saturating_sub(200)..at + marker.len()];
+        assert!(
+            seg.contains("flex_1"),
+            "拖拽 spacer 须用 flex_1 撑满顶栏中段空白宽度"
+        );
+        assert!(
+            seg.contains(".h(zpx(28.))") || seg.contains(".h_full()"),
+            "Drag spacer 须带显式高度(h_full 或 h(zpx(28.))),否则 items_center 下空 div 塌成 0 高、整片空白拖不动窗"
         );
     }
 }
