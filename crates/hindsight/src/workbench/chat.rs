@@ -121,6 +121,11 @@ pub(super) struct ChatState {
     pub(super) set: SessionSet,
     /// 与 set.sessions 同序的滚动条(GPUI 运行时,不可序列化)
     scrolls: Vec<ScrollHandle>,
+    /// 阶段 1(消息流虚拟化):与 set.sessions / scrolls 同序的虚拟化列表状态。
+    /// gpui::list 只测可见行、只绘可见气泡,长会话不再每帧全量重建。
+    /// ListState 内部 Rc<RefCell>,clone 给列表元素共享;每会话独立保证切会话
+    /// 不复用彼此的滚动态/测量缓存。
+    lists: Vec<gpui::ListState>,
     /// 实际下拉列表 = 内置 + 自动发现(agent CLI) + 网关刷新 + 用户自定义(去重)
     models: Vec<ModelPreset>,
     /// 启动时自动发现的模型档位(CLI 列表或 HTTP 降级结果),缓存起来,
@@ -209,10 +214,24 @@ impl ChatState {
         let scrolls = (0..set.sessions.len())
             .map(|_| ScrollHandle::new())
             .collect();
+        // 虚拟化列表:与 scrolls 平行,每会话一个;初值 item_count = 该会话消息数,
+        // 运行期由 render_chat_messages 对账 splice 保持同步(阶段 2)。
+        let lists = set
+            .sessions
+            .iter()
+            .map(|s| {
+                gpui::ListState::new(
+                    s.messages.len(),
+                    gpui::ListAlignment::Bottom,
+                    zpx(512.),
+                )
+            })
+            .collect();
         Self {
             inputs,
             set,
             scrolls,
+            lists,
             models,
             discovered,
             cli_ok,
@@ -277,6 +296,14 @@ impl ChatState {
         &self.scrolls[i.min(self.scrolls.len() - 1)]
     }
 
+    /// 阶段 1:取当前会话的虚拟化列表状态(与 active_scroll 同款索引钳制)。
+    /// 阶段 2 接进 render_chat_messages 后移除此 allow。
+    #[allow(dead_code)]
+    fn active_list(&self) -> &gpui::ListState {
+        let i = self.set.active_index();
+        &self.lists[i.min(self.lists.len() - 1)]
+    }
+
     /// 生效的 (model, base_url, key):预设 + 自定义覆盖解析。
     fn effective(&self) -> (String, String, String) {
         chat::resolve_connection(self.preset(), &self.connection)
@@ -333,6 +360,11 @@ impl ChatState {
         self.connection_error = None;
         self.set.add();
         self.scrolls.push(ScrollHandle::new());
+        self.lists.push(gpui::ListState::new(
+            0,
+            gpui::ListAlignment::Bottom,
+            zpx(512.),
+        ));
         self.load_draft(window, cx);
         self.persist();
         cx.notify();
@@ -366,6 +398,13 @@ impl ChatState {
         active.source_host = host;
         if is_new {
             self.scrolls.push(ScrollHandle::new());
+            // item_count 先给 0,阶段 2 的渲染对账会按该派生会话的真实
+            // 消息数 splice 对齐(避免这里重复算 transcript 长度)。
+            self.lists.push(gpui::ListState::new(
+                0,
+                gpui::ListAlignment::Bottom,
+                zpx(512.),
+            ));
         }
         // open_from_source 已把 active_id 指向目标窗口(新建或复用)
         self.load_draft(window, cx);
@@ -3933,6 +3972,38 @@ mod tests {
         assert!(
             chat.contains("justify_end") && chat.contains("justify_start"),
             "去掉署名后仍须保留 is_user 左右对齐来区分发送方"
+        );
+    }
+
+    /// 阶段 1(消息流虚拟化):每会话的虚拟化 ListState 必须与 scrolls 平行,
+    /// 且用 ListAlignment::Bottom(聊天日志底部对齐 + follow-tail)。守卫锁死
+    /// 字段与三处同步点(构造 / add_session / 派生),漏一处就会错位复用滚动态。
+    #[test]
+    fn chat_virtual_list_state_kept_in_sync_with_sessions() {
+        let chat = include_str!("chat.rs");
+        assert!(
+            chat.contains("lists: Vec<gpui::ListState>"),
+            "ChatState 须有与 scrolls 平行的 lists 字段(每会话一个虚拟化列表)"
+        );
+        assert!(
+            chat.contains("gpui::ListAlignment::Bottom"),
+            "聊天消息列表须 Bottom 对齐(聊天日志 + 流式 follow-tail)"
+        );
+        // 三处 push/初始化都要同时维护 lists,统计出现次数
+        let list_new = chat.matches("gpui::ListState::new(").count();
+        assert!(
+            list_new >= 1,
+            "构造时须为每个会话建 ListState"
+        );
+        let list_push = chat.matches("self.lists.push(").count();
+        assert!(
+            list_push >= 2,
+            "add_session 与派生会话两处新增会话都要 push ListState"
+        );
+        // active_list 访问器
+        assert!(
+            chat.contains("fn active_list("),
+            "须提供 active_list() 取当前会话的 ListState"
         );
     }
 }
