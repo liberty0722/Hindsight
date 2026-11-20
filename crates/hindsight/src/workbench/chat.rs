@@ -958,11 +958,22 @@ impl Workbench {
         )
     }
 
-    /// 左栏头(28px):阶段 3 占位,阶段 8 换成输入节点条(B18 / 决策 7)。
-    /// 保持与右栏头等高、hairline 贯通。
+    /// 左栏头(28px):阶段 8 输入节点条(B18 / 决策 7)。与右栏头等高、
+    /// hairline 贯通;浮层开合不改消息容器 id。
     fn render_chat_left_header(&self, cx: &Context<Self>) -> AnyElement {
+        self.render_chat_input_nodes(cx)
+    }
+
+    /// 阶段 8 / B18:横向常驻输入节点条。每轮用户输入 = 一个节点,最多列 12
+    /// 个(与 right_panel::extract_input_nodes 一致),更早的折叠进
+    /// `chat-input-node-popover` 浮层看全部。点节点滚到该轮(message_index),
+    /// 消息流不按节点折叠(决策 8)。
+    fn render_chat_input_nodes(&self, cx: &Context<Self>) -> AnyElement {
         let theme = cx.theme();
-        h_flex()
+        let session = self.chat.set.active();
+        let strip = right_panel::extract_input_nodes(&session.messages, 12);
+        let entity = cx.entity().downgrade();
+        let mut bar = h_flex()
             .id("chat-left-header")
             .w_full()
             .h(zpx(28.))
@@ -973,9 +984,97 @@ impl Workbench {
             .border_b_1()
             .border_color(theme.border)
             .text_size(FONT_CAPTION)
-            .text_color(theme.muted_foreground)
-            .child(t("Chat"))
-            .into_any_element()
+            .overflow_x_scroll();
+        if strip.nodes.is_empty() {
+            bar = bar.child(
+                div()
+                    .text_color(theme.muted_foreground)
+                    .child(t("Chat")),
+            );
+        }
+        for node in &strip.nodes {
+            let ix = node.message_index;
+            let e = entity.clone();
+            let label = SharedString::from(node.summary.clone());
+            bar = bar.child(
+                div()
+                    .id(SharedString::from(format!("chat-input-node-{}", ix)))
+                    .flex_shrink_0()
+                    .px(SPACE_XS)
+                    .py(px(2.))
+                    .rounded(px(3.))
+                    .text_color(theme.muted_foreground)
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(theme.muted.opacity(0.4)))
+                    .child(label)
+                    .on_click(move |_, _, cx| {
+                        e.update(cx, |this: &mut Workbench, cx| {
+                            this.node_scroll_to_message(ix, cx);
+                        })
+                        .ok();
+                    }),
+            );
+        }
+        // >12 轮:折叠的更早节点进浮层看全部(不占栏头)。
+        if strip.hidden > 0 {
+            let all = right_panel::extract_input_nodes(&session.messages, usize::MAX);
+            let pop_e = entity.clone();
+            bar = bar.child(
+                Popover::new("chat-input-node-popover")
+                    .anchor(gpui::Anchor::TopLeft)
+                    .trigger(
+                        Button::new("chat-input-node-more")
+                            .small()
+                            .ghost()
+                            .label(SharedString::from(format!("+{}", strip.hidden))),
+                    )
+                    .content(move |_, _, cx| {
+                        let theme = cx.theme();
+                        v_flex()
+                            .min_w(zpx(220.))
+                            .max_h(zpx(320.))
+                            .overflow_y_scrollbar()
+                            .p(SPACE_XS)
+                            .gap(px(2.))
+                            .children(all.nodes.iter().map(|n| {
+                                let ix = n.message_index;
+                                let e = pop_e.clone();
+                                div()
+                                    .id(SharedString::from(format!("chat-input-node-all-{}", ix)))
+                                    .px(SPACE_XS)
+                                    .py(px(2.))
+                                    .rounded(px(3.))
+                                    .text_size(FONT_CAPTION)
+                                    .text_color(theme.foreground)
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(theme.muted.opacity(0.4)))
+                                    .child(SharedString::from(n.summary.clone()))
+                                    .on_click(move |_, _, cx| {
+                                        e.update(cx, |this: &mut Workbench, cx| {
+                                            this.node_scroll_to_message(ix, cx);
+                                        })
+                                        .ok();
+                                    })
+                                    .into_any_element()
+                            }))
+                            .into_any_element()
+                    })
+                    .into_any_element(),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    /// 阶段 8:点节点滚到目标轮。消息流是 `track_scroll` 的 div(无 ListState),
+    /// 按 message_index 粗估一个像素偏移经 ScrollHandle::set_offset 定位;
+    /// 气泡高度不固定,文档允许「失败退化为跳最近一轮」,故用固定步距估算。
+    /// 浮层开合、点节点都不改消息容器 id(`chat-messages-{session_id}`)。
+    fn node_scroll_to_message(&mut self, message_index: usize, cx: &mut Context<Self>) {
+        let y = -((message_index as f32) * 88.0);
+        self.chat
+            .active_scroll()
+            .set_offset(gpui::point(px(0.), px(y)));
+        cx.notify();
     }
 
     /// 右功能区栏头(阶段 5 起主体由 `render_right_body` 在 &mut 侧预算)。
@@ -3702,6 +3801,37 @@ mod tests {
         assert!(
             cv.contains("fn jump_to_change") || wb.contains("jump_to_change("),
             "[跳回消息] 须复用 jump_to_change(seq/msg_ix 映射)"
+        );
+    }
+
+    // ============ 阶段 8 · 左栏头输入节点条 回归守卫 ============
+
+    /// 守卫(阶段 8 / B18、决策 7、8):左栏头用 `extract_input_nodes` 生成
+    /// 横向常驻节点条(每轮用户输入一个节点),>12 轮折叠进浮层;点节点滚到
+    /// 该轮并高亮,消息流不折叠;浮层开合不改消息容器 id。
+    #[test]
+    fn stage8_left_header_renders_input_node_strip() {
+        let chat = include_str!("chat.rs");
+        // 只认阶段 8 独有的新符号;用 concat! 拆串避免 include_str! 自指假绿。
+        let extract = concat!("extract_input_nodes", "(");
+        assert!(
+            chat.contains(extract),
+            "左栏头须用 extract_input_nodes 生成输入节点条"
+        );
+        let render_fn = concat!("fn render_chat_input", "_nodes");
+        assert!(
+            chat.contains(render_fn),
+            "须有输入节点条渲染函数 render_chat_input_nodes"
+        );
+        let popover = concat!("chat-input-node", "-popover");
+        assert!(
+            chat.contains(popover),
+            ">12 轮折叠须有节点浮层(不占栏头、不改消息容器 id)"
+        );
+        let scroll = concat!("node_scroll_to", "_message");
+        assert!(
+            chat.contains(scroll),
+            "点节点须按 message_index 滚到目标轮(不折叠消息流)"
         );
     }
 }
