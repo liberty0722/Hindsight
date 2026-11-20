@@ -2604,16 +2604,6 @@ impl Workbench {
             .py(SPACE_SM)
             .rounded(RADIUS_KBD)
             .bg(bubble_bg)
-            .gap(zpx(4.))
-            .child(
-                div()
-                    .text_size(FONT_LABEL)
-                    .font_semibold()
-                    .text_color(theme.muted_foreground)
-                    // assistant 回复统一标"助手":OpenAI-compatible 后端并非左侧那个
-                    // coding agent,且当前 agent 会随下拉切换,不应反向改写历史署名。
-                    .child(if is_user { t("You") } else { t("Assistant") }),
-            )
             .child(content);
         h_flex()
             .w_full()
@@ -3918,6 +3908,31 @@ mod tests {
         assert!(
             seg.contains(".h(zpx(28.))") || seg.contains(".h_full()"),
             "Drag spacer 须带显式高度(h_full 或 h(zpx(28.))),否则 items_center 下空 div 塌成 0 高、整片空白拖不动窗"
+        );
+    }
+
+    /// 守卫(用户 2026-11-20「这部不要显示你助手这些没必要的信息」):
+    /// 聊天消息气泡顶部不再渲染「你」/「助手」角色署名。消息靠左右对齐
+    /// (justify_end / justify_start)+气泡底色区分发送方,署名属冗余信息。
+    /// 注意只约束 chat_bubble 内的角色标签,不误伤工具卡「Tool output」、
+    /// 「Thinking…」、错误提示等其它小字标签。
+    #[test]
+    fn chat_bubble_has_no_role_label() {
+        let chat = include_str!("chat.rs");
+        let you = concat!("t(\"", "You\")");
+        let assistant = concat!("t(\"", "Assistant\")");
+        assert!(
+            !chat.contains(you),
+            "消息气泡不得再显示角色署名「你」(You)"
+        );
+        assert!(
+            !chat.contains(assistant),
+            "消息气泡不得再显示角色署名「助手」(Assistant)"
+        );
+        // 左右对齐判据仍在,去掉署名后仍靠对齐区分发送方
+        assert!(
+            chat.contains("justify_end") && chat.contains("justify_start"),
+            "去掉署名后仍须保留 is_user 左右对齐来区分发送方"
         );
     }
 }

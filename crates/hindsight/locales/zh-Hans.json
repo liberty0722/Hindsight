@@ -563,8 +563,6 @@
   "Clear conversation": "清空对话",
   "Start a conversation. Pick an agent and a model above.": "开始对话吧。先在上方选一个 agent 和模型。",
   "Thinking…": "思考中…",
-  "You": "你",
-  "Assistant": "助手",
   "Message… (Enter to send)": "输入消息…（回车发送）",
   "Send": "发送",
   "Endpoint: {}": "接口地址：{}",
