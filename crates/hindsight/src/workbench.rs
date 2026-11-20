@@ -4618,7 +4618,14 @@ impl Workbench {
             // L2:工作区 Files/Diff 两子态统一走代码主体(左项目树 + 右半
             // 按子态切预览/并排 diff),不再是两套独立视图。
             RightView::TreeAndPreview => self.render_code_body(cx),
-            RightView::SideBySideDiff => self.render_code_body(cx),
+            RightView::SideBySideDiff => {
+                // L3a:异步加载回填 changes 后 sel_key 为空会落到空源码视图,
+                // 渲染前幂等补默认选中,并排 diff 才有数据。
+                if let Some(detail) = &mut self.detail {
+                    changes_view::ensure_diff_selection(detail);
+                }
+                self.render_code_body(cx)
+            }
             RightView::ListAndReader => match mode {
                 right_panel::RightPanelMode::Memory => self.render_memory(cx),
                 right_panel::RightPanelMode::Skills => self.render_skills(cx),

@@ -3910,7 +3910,8 @@ mod tests {
         assert!(
             chat.contains("fn render_code_body")
                 && wb.contains("RightView::TreeAndPreview => self.render_code_body")
-                && wb.contains("RightView::SideBySideDiff => self.render_code_body"),
+                && wb.contains("RightView::SideBySideDiff =>")
+                && wb.contains("self.render_code_body(cx)"),
             "L2:Files/Diff 两个 RightView 须统一分派到 render_code_body 代码主体"
         );
         assert!(
@@ -4258,6 +4259,26 @@ mod tests {
         assert!(
             chat.contains(panel) || wb.contains(panel),
             "Diff 子态右半须复用改动面板 render_changes_panel(并排 diff)"
+        );
+    }
+
+    /// 布局批次 L3a:Diff 子态冷启动/open_detail 异步加载后 sel_key 为空,
+    /// 会让 render_changes_panel 落到空源码视图(「这里还没有内容」)。渲染前
+    /// 必须补默认选中第一个改动文件并生成 MergedView,并排 diff 才有数据。
+    #[test]
+    fn l3a_diff_submode_ensures_default_selection_before_render() {
+        let wb = include_str!("../workbench.rs");
+        let cv = include_str!("changes_view.rs");
+        let ensure = concat!("ensure_diff_selection", "(");
+        assert!(
+            wb.contains(ensure),
+            "Diff 子态渲染前须调 ensure_diff_selection 补默认选中"
+        );
+        let sync = concat!("sync_selected", "(");
+        let merged = concat!("ensure_merged", "(");
+        assert!(
+            cv.contains(sync) && cv.contains(merged),
+            "补选中须复用 sync_selected + ensure_merged"
         );
     }
 }

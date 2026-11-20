@@ -398,6 +398,26 @@ fn ensure_merged(detail: &mut DetailState) {
     detail.changes.merged.insert(selected, Rc::new(view));
 }
 
+/// 布局批次 L3a:Diff 子态(含 HINDSIGHT_RIGHT_MODE=diff 冷启动)经 open_detail
+/// 异步回填 changes 后,sel_key 仍为空会让 render_changes_panel 落到空源码
+/// 视图(「这里还没有内容」)。每帧渲染前幂等补一次:默认选中首个改动文件、
+/// 同步 selected、生成 MergedView、按需读源码。各子步都有 contains_key /
+/// is_none 守卫,重复调用无副作用、不重建已算好的 diff。
+pub(super) fn ensure_diff_selection(detail: &mut DetailState) {
+    if detail.changes.files.is_empty() {
+        return;
+    }
+    if detail.changes.sel_key.is_none() {
+        detail.changes.sel_key = first_entry_key(detail);
+        detail.changes.diff_scroll
+            .set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
+        detail.changes.change_cursor = None;
+    }
+    sync_selected(detail);
+    ensure_merged(detail);
+    ensure_read(detail);
+}
+
 /// 读过的文件内容。远程会话的文件不在本机,读到的同名文件不可信
 fn read_view(path: &str, meta: &SessionMeta) -> ReadView {
     if !meta.host.is_empty() {
