@@ -4499,6 +4499,14 @@ impl Workbench {
         }
     }
 
+    /// 阶段 14:退出兜底。main.rs 的 on_app_quit 在关软件前调它,把当前会话
+    /// 的消息流滚动位置补记进 chat_scroll.json;即时 capture 已覆盖切会话/
+    /// 跳转/一键到底,这里补上「纯滚动后直接关软件」的最后一次位置。无副作用
+    /// 地失败(窗口已释放)时退回即时记录,不影响退出流程。
+    pub(crate) fn flush_chat_scroll(&mut self) {
+        self.chat.capture_active_scroll();
+    }
+
     /// 详情页「在聊天窗口打开」:把当前只读历史会话复制/复用成一个自建续聊窗口,
     /// 再切到聊天页。原历史/磁盘/SQLite 全程只读,续聊只发生在 Hindsight 副本里。
     /// 进入 Chat 页时 sync_sidebar 只改写「无消息」的空会话 agent,派生会话带有
@@ -6846,6 +6854,11 @@ impl Workbench {
                 }
                 let images = take_image_slots(&mut messages);
                 let files = hindsight_core::changes::collect(&messages, &meta.project_path);
+                let vcs = hindsight_core::vcs::snapshot(
+                    &meta.project_path,
+                    &meta.host,
+                    files.clone(),
+                );
                 let reads =
                     hindsight_core::changes::collect_read_turns(&messages, &meta.project_path);
                 // 第二期 / 第三期:标识符推断的「可能相关」分组 + 符号定义索引。
@@ -6892,7 +6905,7 @@ impl Workbench {
                 };
                 let refs =
                     hindsight_core::code_refs::collect(&messages, &meta.project_path, &meta.host);
-                (messages, images, files, reads, related, symbols, refs)
+                (messages, images, files, reads, related, symbols, refs, vcs)
             });
             (meta.key.clone(), result)
         });
@@ -6908,7 +6921,7 @@ impl Workbench {
                 if let Some(detail) = detail {
                     detail.loading = false;
                     match result {
-                        Ok((messages, images, files, reads, related, symbols, refs)) => {
+                        Ok((messages, images, files, reads, related, symbols, refs, vcs)) => {
                             detail.msg_list = gpui::ListState::new(
                                 messages.len(),
                                 gpui::ListAlignment::Bottom,
@@ -6929,7 +6942,8 @@ impl Workbench {
                             detail.images = images;
                             detail.changes =
                                 changes_view::ChangesPanel::new(Rc::new(files), Rc::new(reads))
-                                    .with_relations(related, symbols);
+                                    .with_relations(related, symbols)
+                                    .with_vcs(Rc::new(vcs));
                             detail.context.refs = refs;
                             detail.zoom = None;
                             detail.error = None;

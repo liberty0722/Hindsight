@@ -632,6 +632,8 @@
   "Before": "改动前",
   "After": "改动后",
   "Whole file: rewound from the file on disk": "整文件对比：由磁盘上的当前文件倒推",
+  "Left: source at git HEAD · Right: working tree": "整文件对比：左=git HEAD 源码，右=工作区当前文件",
+  "Left: source at svn BASE · Right: working tree": "整文件对比：左=svn BASE 源码，右=工作区当前文件",
   "Includes changes made outside the edit tools (scripts, manual edits)": "包含改文件工具之外的改动（如脚本、手动修改）",
   "Pieced together from edit snippets: the file isn't available locally": "按片段合并：本机拿不到这个文件",
   "Pieced together from edit snippets: the file has changed since this session": "按片段合并：文件在会话之后又被改过",
@@ -653,5 +655,6 @@
   "Select a file to preview": "选择一个文件来预览",
   "No changes for this file": "这个文件没有改动",
   "Browse all": "浏览全部",
-  "Project files": "项目文件"
+  "Project files": "项目文件",
+  "Latest": "最新"
 }

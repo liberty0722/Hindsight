@@ -342,9 +342,21 @@ fn main() {
 
         cx.on_action(|_: &Quit, cx| main_window::quit(cx));
         // 退出前把主窗几何落盘(节流写盘可能还没触发);Dock 的 Quit、注销关机
-        // 都走这里,不只 ⌘Q
+        // 都走这里,不只 ⌘Q。阶段 14:顺带兜底补记聊天滚动位置,覆盖「纯滚动后
+        // 直接关软件」;窗口已释放/借出时 update 失败静默跳过,退回即时 capture。
         cx.on_app_quit(|cx| {
             main_window::flush(cx);
+            if let Some(handle) = cx.try_global::<MainWindow>().map(|main| main.0) {
+                if let Some(workbench) = handle
+                    .update(cx, |root, _window, _| {
+                        root.view().clone().downcast::<Workbench>().ok()
+                    })
+                    .ok()
+                    .flatten()
+                {
+                    workbench.update(cx, |wb, _| wb.flush_chat_scroll());
+                }
+            }
             async {}
         })
         .detach();

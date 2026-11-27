@@ -36,6 +36,40 @@ pub(super) struct ChatInputs {
 const CONN_PREF: &str = "chat_connection.json";
 const SESSIONS_PREF: &str = "chat_sessions.json";
 const MODELS_PREF: &str = "chat_models.json";
+/// 阶段 14:按会话记住消息流滚动位置与轮次游标。ListState 进程内常驻(切会话
+/// 不丢滚动态),需持久化的是进程重启这一跳;独立文件,不动 SessionSet 序列化契约。
+const SCROLL_PREF: &str = "chat_scroll.json";
+
+/// 单个会话记住的位置。`item_ix == 该会话消息数` 表示「在末尾 / follow-tail」,
+/// 恢复成 gpui::ListOffset{item_ix: count} 即回到最新;小于它则是中间某轮。
+/// `offset_in_item` 是 Pixels 的 f32 值(Pixels.0 不外露,用 as_f32/px 转换)。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct SavedScroll {
+    item_ix: usize,
+    offset_in_item: f32,
+    nav_cursor: usize,
+}
+
+/// 按会话 id 记的一份滚动快照。用 HashMap 而非 Vec:会话可增删,id 稳定。
+type ScrollMemo = std::collections::HashMap<u64, SavedScroll>;
+
+fn load_scroll_memo() -> ScrollMemo {
+    crate::prefs::read(SCROLL_PREF)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_scroll_memo(memo: &ScrollMemo) {
+    if let Ok(bytes) = serde_json::to_vec(memo) {
+        let _ = crate::prefs::write(SCROLL_PREF, &bytes);
+    }
+}
+
+/// 阶段 14:无记录时的默认轮次游标 = 最新一轮(total-1);空会话回落到 0。
+/// 抽成纯函数便于确定性单测「默认最新」语义。
+fn nav_at_latest(total: usize) -> usize {
+    total.saturating_sub(1)
+}
 
 /// 面包屑分组树:每个项目组默认只展示的会话条数,超出的折叠到「展开更多 (N)」。
 /// 与图 1g 参考一致——每组 5 条,多于 5 条给展开更多,避免弹出层里一个项目刷屏。
@@ -156,6 +190,9 @@ pub(super) struct ChatState {
     /// L4:底部输入导航胶囊当前选中的「第几轮用户输入」(下标,0-based)。
     /// 点 ↑/↓ 或浮层节点时更新,并滚到对应消息;切会话时由 min(total-1) 夹取。
     pub(super) input_nav_cursor: usize,
+    /// 阶段 14:按会话记住滚动位置与轮次游标,进程重启后 restore_scrolls 恢复。
+    /// 「离开当前会话」(切/新建/跳转/一键到底)时 capture_active_scroll 更新并写盘。
+    scroll_memo: ScrollMemo,
 }
 
 /// 发现下拉模型:优先用 CodeBuddy CLI 的 /model 列表(分「接入内网官方 /
@@ -224,7 +261,18 @@ impl ChatState {
                 )
             })
             .collect();
-        Self {
+        // 阶段 14:读回按会话记住的滚动位置。无记录的会话不 scroll_to,
+        // 保持 ListAlignment::Bottom 的天然末尾(默认最新);有记录的按锚点恢复。
+        let scroll_memo = load_scroll_memo();
+        // 当前激活会话的轮次游标:有记录用记录值,无记录默认落在最新一轮
+        // (total-1),修掉旧版恒为 0 导致「重进显示第 1 轮」的割裂。
+        let active_nav = scroll_memo
+            .get(&set.active_id)
+            .map(|s| s.nav_cursor)
+            .unwrap_or_else(|| {
+                nav_at_latest(right_panel::extract_input_nodes(&set.active().messages, usize::MAX).total)
+            });
+        let state = Self {
             inputs,
             set,
             lists,
@@ -241,8 +289,70 @@ impl ChatState {
             tree_loading: false,
             tree_agent: None,
             tree_expanded_groups: HashSet::new(),
-            input_nav_cursor: 0,
+            input_nav_cursor: active_nav,
+            scroll_memo,
+        };
+        state.restore_scrolls();
+        state
+    }
+
+    /// 阶段 14:启动恢复。对每个有记录的会话按其滚动锚点 scroll_to;末尾记录
+    /// (item_ix==消息数)恢复成 gpui::ListOffset{item_ix:count} 保持 follow-tail。
+    /// 记录越界(会话消息被清空/删过)时 scroll_to 会夹到 count,不会 panic。
+    fn restore_scrolls(&self) {
+        for (i, s) in self.set.sessions.iter().enumerate() {
+            let Some(saved) = self.scroll_memo.get(&s.id) else {
+                continue;
+            };
+            let list = &self.lists[i.min(self.lists.len().saturating_sub(1))];
+            list.scroll_to(gpui::ListOffset {
+                item_ix: saved.item_ix,
+                offset_in_item: px(saved.offset_in_item),
+            });
         }
+    }
+
+    /// 阶段 14:离开当前会话 / 主动跳转前,读 ListState 当前滚动锚点记进 memo
+    /// 并写盘。Bottom 对齐在末尾时 logical_scroll_top() 返回 item_ix=count,
+    /// 正好作为「在最新」的持久标记。供 Workbench::flush_chat_scroll 在退出兜底调用。
+    pub(super) fn capture_active_scroll(&mut self) {
+        let id = self.set.active_id;
+        let top = self.active_list().logical_scroll_top();
+        self.scroll_memo.insert(
+            id,
+            SavedScroll {
+                item_ix: top.item_ix,
+                offset_in_item: top.offset_in_item.as_f32(),
+                nav_cursor: self.input_nav_cursor,
+            },
+        );
+        save_scroll_memo(&self.scroll_memo);
+    }
+
+    /// 阶段 14:一键回到最新。消息流滚到末尾(item_ix=消息数,follow-tail),
+    /// 轮次游标置最新一轮,并把「在末尾」记进 memo。无 cx:notify 由调用方做。
+    fn jump_to_latest(&mut self) {
+        let total = right_panel::extract_input_nodes(&self.set.active().messages, usize::MAX)
+            .total;
+        self.input_nav_cursor = nav_at_latest(total);
+        let count = self.active_list().item_count();
+        self.active_list().scroll_to(gpui::ListOffset {
+            item_ix: count,
+            offset_in_item: px(0.),
+        });
+        self.capture_active_scroll();
+    }
+
+    /// 阶段 14:切到目标会话后,把全局轮次游标设为该会话记住的值;无记录则
+    /// 落到最新一轮。配合 restore_scrolls 完成「回来恢复 / 默认最新」。
+    fn apply_session_nav(&mut self) {
+        self.input_nav_cursor = self
+            .scroll_memo
+            .get(&self.set.active_id)
+            .map(|s| s.nav_cursor)
+            .unwrap_or_else(|| {
+                nav_at_latest(right_panel::extract_input_nodes(&self.set.active().messages, usize::MAX).total)
+            });
     }
 
     /// 重建下拉列表。删档位后必须同步重索引所有会话的 model_ix,否则会指向
@@ -331,12 +441,15 @@ impl ChatState {
 
     pub(super) fn add_session(&mut self, window: &mut Window, cx: &mut Context<Workbench>) {
         self.save_draft(cx);
+        // 阶段 14:离开当前会话前记下滚动位置(切 active 之前,读的还是旧会话的 ListState)。
+        self.capture_active_scroll();
         // 已有空会话(还没发首条消息)就切过去,不再新建一个——否则连点 +
         // 会堆出一排同名「新对话」空标签,彼此无法区分(2026-11-18 用户反馈)。
         if let Some(empty) = self.set.find_empty_session() {
             self.connection_error = None;
             if self.set.switch(empty) {
                 self.load_draft(window, cx);
+                self.apply_session_nav();
             }
             self.persist();
             cx.notify();
@@ -355,6 +468,7 @@ impl ChatState {
             zpx(512.),
         ));
         self.load_draft(window, cx);
+        self.apply_session_nav();
         self.persist();
         cx.notify();
     }
@@ -376,6 +490,8 @@ impl ChatState {
         cx: &mut Context<Workbench>,
     ) {
         self.save_draft(cx);
+        // 阶段 14:离开当前会话前记下滚动位置(切 active 之前,读的还是旧会话的 ListState)。
+        self.capture_active_scroll();
         let messages = chat::transcript_to_chat_messages(transcript);
         let (_id, is_new) = self
             .set
@@ -396,6 +512,7 @@ impl ChatState {
         }
         // open_from_source 已把 active_id 指向目标窗口(新建或复用)
         self.load_draft(window, cx);
+        self.apply_session_nav();
         self.persist();
         cx.notify();
     }
@@ -1112,6 +1229,25 @@ impl Workbench {
                     .label("↓")
                     .on_click(jump((cur + 1).min(total - 1))),
             )
+            // 阶段 14:一键回到最下面最新的会话。无论当前停在哪一轮,强制
+            // 滚到消息末尾并把轮次游标置到最新一轮,重开软件也记得「在末尾」。
+            .child(
+                Button::new("chat-input-nav-latest")
+                    .ghost()
+                    .small()
+                    .rounded(RADIUS_BUTTON)
+                    .label(t("Latest"))
+                    .on_click({
+                        let e = entity.clone();
+                        move |_: &gpui::ClickEvent, _: &mut gpui::Window, cx: &mut gpui::App| {
+                            e.update(cx, |this: &mut Workbench, cx| {
+                                this.chat.jump_to_latest();
+                                cx.notify();
+                            })
+                            .ok();
+                        }
+                    }),
+            )
             .into_any_element()
     }
 
@@ -1124,6 +1260,8 @@ impl Workbench {
             item_ix: message_index,
             offset_in_item: px(0.),
         });
+        // 阶段 14:用户主动跳到某轮后记下位置,重启可恢复。
+        self.chat.capture_active_scroll();
         cx.notify();
     }
 
@@ -1869,20 +2007,43 @@ impl Workbench {
         tab: ContextTab,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let Some(key) = self.chat.set.active().source_key.clone() else {
-            // 纯新建对话没有项目归属,右区 Files 走空态。
-            return;
+            // 纯新建对话没有项目归属,右区 Files 走空态;交回调用方回退。
+            return false;
         };
         // 阶段 7 / B9:改动卡 / 文件 [差异] 入口(ContextTab::Diff)统一切到
         // Diff 模式并定位;普通文件链接切 Files。右区常驻、展开、清聚焦。
-        let mode = if matches!(tab, ContextTab::Diff) {
+        let is_diff = matches!(tab, ContextTab::Diff);
+        let mode = if is_diff {
             right_panel::RightPanelMode::Diff
         } else {
             right_panel::RightPanelMode::Files
         };
         self.set_right_mode(mode, window, cx);
         self.context_open.insert(key.clone(), true);
+        // 阶段 15:返回值 = 是否成功在应用内处理。Diff 切到改动面板算已处理;
+        // Files/Preview 只有把项目内文件登记进 right_files 才算成功。项目外
+        // 绝对路径(strip_prefix 失败)或项目不可用返回 false,由
+        // handle_chat_link_click 回退 open_session_href,不再静默。
+        let mut handled = is_diff;
+        if !is_diff {
+            let session = self.chat.set.active();
+            let project = right_panel::resolve_project_from_session(
+                &session.source_project_path,
+                &session.source_project_name,
+            );
+            if project.usable {
+                let rel = std::path::Path::new(&path)
+                    .strip_prefix(&project.path)
+                    .ok()
+                    .map(|p| p.to_string_lossy().replace('\\', "/"));
+                if let Some(rel) = rel {
+                    self.right_files.open_file(&project.path, &rel);
+                    handled = true;
+                }
+            }
+        }
         // detail.context.selected/tab 供差异定位与 [跳回消息] 复用。
         if let Some(detail) = &mut self.detail {
             if detail.meta.key == key {
@@ -1893,6 +2054,7 @@ impl Workbench {
             }
         }
         cx.notify();
+        handled
     }
 
     /// 顶部工具条里的项目入口:可点 chip(在文件管理器打开目录)、Context 抽屉
@@ -2556,12 +2718,23 @@ impl Workbench {
             // flex_1 只给宽度:父容器 items_center() 按内容定高,空 div 不给
             // 显式 .h(...) 会塌成 0 高、整片空白没有拖拽热区(用户 2026-11-20
             // 报「顶栏中间空白拖不动」)。给到与窗口按钮同高的 28px。
+            //
+            // 拖窗抑制文本拖选(用户 2026-11-23 报「拖整个窗口再移到聊天正文
+            // 会触发拖动选中」):gpui-component 的窗口级文本选择层监听全局
+            // MouseDown,无人抑制时会在按下点 begin_in_window 起一次拖选;
+            // 系统拖窗(HTCAPTION)期间光标扫过正文,选择被一路拉蓝。显式
+            // suppress_text_selection 让这次按下不启动窗口级拖选。只设标志,
+            // 绝不 stop_propagation / prevent_default——否则 NC 鼠标事件被
+            // GPUI 判为 handled,不再交回 DefWindowProc,窗口就拖不动了。
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .h(zpx(28.))
-                    .window_control_area(WindowControlArea::Drag),
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        gpui_component::GlobalState::suppress_text_selection(cx);
+                    }),
             )
             .children(self.render_chat_project_controls(cx))
             .child(
@@ -2793,9 +2966,15 @@ impl Workbench {
             crate::markdown_links::open_session_href(href, remote, project_path, window, cx);
             return;
         };
-        entity.update(cx, |this, cx| {
-            this.open_chat_file(path, ContextTab::Preview, window, cx);
+        // 阶段 15:命中本机文件后尝试应用内预览。open_chat_file 返回 false
+        // (项目外绝对路径 / 无项目归属 / 项目不可用)时回退到原有系统行为:
+        // 文件管理器打开 / 外链 / 远程提示,不再「点了没反应」。
+        let handled = entity.update(cx, |this, cx| {
+            this.open_chat_file(path, ContextTab::Preview, window, cx)
         });
+        if !handled {
+            crate::markdown_links::open_session_href(href, remote, project_path, window, cx);
+        }
     }
 
     /// 助手 Markdown 正文的链接回调:只放行左键/中键/键盘激活,点击走应用内打开。
@@ -4142,6 +4321,277 @@ mod tests {
         assert!(
             design.contains("B 方案 v2") || design.contains("右功能区"),
             "阶段9 须同步 DESIGN.md(页面结构/模式列表)"
+        );
+    }
+
+    // ============ 阶段 10 · 版本库 diff(方案 A)回归守卫 ============
+
+    /// 守卫(方案 A):「差异」面板接到 git/svn 真实工作区改动——左=版本库
+    /// 基线源码,右=工作区当前文件。锁住四处接线,防止后续改动把并排数据源
+    /// 又退回「从会话转录反推改动前整文件」(文件后来被改过就退化成片段内联)。
+    #[test]
+    fn stage10_vcs_diff_wires_baseline_into_side_by_side() {
+        let lib = include_str!("../../../hindsight-core/src/lib.rs");
+        let core_vcs = include_str!("../../../hindsight-core/src/vcs.rs");
+        let cv = include_str!("changes_view.rs");
+        let wb = include_str!("../workbench.rs");
+        // ① core 注册 vcs 模块,且提供 snapshot / VcsSnapshot / diff_for
+        assert!(
+            lib.contains(concat!("pub mod ", "vcs;")),
+            "core 须注册 vcs 模块"
+        );
+        assert!(
+            core_vcs.contains(concat!("pub fn ", "snapshot("))
+                && core_vcs.contains(concat!("pub struct ", "VcsSnapshot"))
+                && core_vcs.contains(concat!("fn diff_for", "(")),
+            "vcs 须提供 snapshot / VcsSnapshot / diff_for"
+        );
+        // ② 后台加载任务产出 vcs 快照并注入面板
+        assert!(
+            wb.contains(concat!("vcs::", "snapshot("))
+                && wb.contains(concat!(".with_vcs", "(")),
+            "workbench 后台任务须抓 vcs 快照并用 with_vcs 注入面板"
+        );
+        // ③ compute 优先用版本库基线整文件产出 full_view(左右并排)
+        assert!(
+            cv.contains(concat!("fn with_vcs", "(mut self"))
+                && cv.contains(concat!("vcs.diff_for", "(&key"))
+                && cv.contains(concat!("full_view(&d.old", ", &d.new")),
+            "compute 须优先用 VcsDiff 的 old/new 走 full_view(左=源码,右=改动)"
+        );
+        // ④ 版本库可用时文件列表改用 status 全量改动
+        assert!(
+            cv.contains(concat!("self.files = Rc::new(vcs.files", ".clone())")),
+            "接入 git/svn 后文件列表须切到 status 全量改动文件"
+        );
+    }
+
+    // ============ 阶段 11 · 右列可编辑 回归守卫 ============
+
+    /// 守卫(用户诉求「右边代码可编辑」):并排 diff 右列(改动后/工作区文件)
+    /// 可就地编辑、原子写回磁盘、刷新内存 diff 缓存立即重算,并在切文件/
+    /// 关面板时退出编辑态丢弃未保存内容,避免编辑器内容串到别的文件。
+    #[test]
+    fn stage11_right_pane_is_editable_and_saves_to_disk() {
+        let cv = include_str!("changes_view.rs");
+        // ① 引入可编辑代码编辑器(Editor / EditorState)
+        assert!(
+            cv.contains(concat!("gpui_component::input::{Editor, ", "EditorState}")),
+            "须引入 Editor/EditorState 作为右列可编辑控件"
+        );
+        // ② 进入编辑 / 保存 / 取消三方法 + 编辑态主体与工具栏
+        assert!(
+            cv.contains(concat!("fn start_editing", "("))
+                && cv.contains(concat!("fn save_editing", "("))
+                && cv.contains(concat!("fn cancel_editing", "("))
+                && cv.contains(concat!("fn editable_body", "("))
+                && cv.contains(concat!("fn edit_toolbar", "(")),
+            "须有 编辑/保存/取消 + 编辑态主体 + 工具栏"
+        );
+        let vcs = include_str!("../../../hindsight-core/src/vcs.rs");
+        // ③ 保存走原子写(core 纯函数 临时文件+rename)+刷新缓存重算 diff
+        assert!(
+            vcs.contains(concat!("pub fn write_worktree_file", "("))
+                && vcs.contains("hindsight-tmp")
+                && vcs.contains(concat!("std::fs::rename", "(&tmp, path)")),
+            "core 须提供原子写工作区文件纯函数"
+        );
+        assert!(
+            cv.contains(concat!("vcs::write_worktree_file", "(&p, &text)"))
+                && cv.contains(concat!("merged.clear", "()"))
+                && cv.contains(concat!("vcs_mut.diffs", ".iter_mut()")),
+            "保存须复用原子写并同步刷新 vcs 快照与 merged 缓存"
+        );
+        // ④ 两处 diff 渲染在编辑态分流到 editable_body
+        assert!(
+            cv.matches("editable_body(&view, cx)").count() >= 2,
+            "render_code_diff 与 render_changes_panel 两处都须支持编辑态"
+        );
+        // ⑤ 切文件 / 关面板退出编辑态
+        assert!(
+            cv.contains(concat!("fn leave_editing", "("))
+                && cv.contains("leave_editing(detail)"),
+            "须有 leave_editing 并在切文件/关面板时调用,避免编辑器串文件"
+        );
+    }
+
+    // ============ 阶段 12 · 拖窗口不触发文本拖选 回归守卫 ============
+
+    /// 守卫(用户 2026-11-23「拖动整个窗口再移动到聊天对话里面会触发拖动选中」):
+    /// 自绘标题栏的窗口拖拽区(HTCAPTION)按下时,须抑制 gpui-component 的
+    /// 窗口级文本拖选,否则系统拖窗期间光标扫过正文会把选择一路拉蓝。抑制
+    /// 只设标志,不得 stop_propagation / prevent_default——NC 鼠标事件被判
+    /// handled 后不再交回 DefWindowProc,窗口就拖不动了。
+    #[test]
+    fn stage12_window_drag_area_suppresses_text_selection() {
+        let chat = include_str!("chat.rs");
+        let drag = "window_control_area(WindowControlArea::Drag)";
+        assert!(chat.contains(drag), "顶栏空白须仍是窗口拖拽区(HTCAPTION)");
+        // 拖拽区 on_mouse_down 里须调抑制(且紧邻 Drag,避免别处误命中)
+        let suppress = concat!(
+            "GlobalState::suppress_text_selection",
+            "(cx)"
+        );
+        assert!(
+            chat.contains(suppress),
+            "拖窗按下须调 GlobalState::suppress_text_selection 阻止窗口级拖选"
+        );
+        // 抑制注释段里明确禁止 stop_propagation / prevent_default;取 Drag 之后
+        // 到下一个 .child 之间的片段核对,确保没有真的调用这两个方法。
+        let seg_start = chat.find(drag).unwrap();
+        let seg_end = chat[seg_start..]
+            .find("\n            )")
+            .map(|i| seg_start + i)
+            .unwrap_or(chat.len());
+        let segment = &chat[seg_start..seg_end];
+        assert!(
+            !segment.contains("stop_propagation()")
+                && !segment.contains("prevent_default()"),
+            "拖窗区不得 stop_propagation/prevent_default,否则吞掉系统拖窗"
+        );
+    }
+
+    // ============ 阶段 13 · 正文文件链接真正打开右侧预览 回归守卫 ============
+
+    /// 守卫(用户 2026-11-23「点击这两个没有提示找不到,也没有跳转」):
+    /// B 方案 v2 右区常驻后,预览由 right_files.active_file() 驱动,而旧的
+    /// open_chat_file 只写 context_open / detail.context.selected(新右区不读),
+    /// 导致正文里命中 File 的链接(绝对路径)既不弹提示也不跳转。修复须在
+    /// 非 Diff(Files/Preview)分支把 path 按项目根转成相对路径后登记进
+    /// right_files.open_file(set_active),且仅在 path 位于项目内时登记,
+    /// 避免把项目外绝对路径硬塞进项目树。
+    #[test]
+    fn stage13_open_chat_file_registers_right_files_preview() {
+        let chat = include_str!("chat.rs");
+        let start = chat
+            .find("fn open_chat_file(")
+            .expect("须有 open_chat_file");
+        let end = chat[start..]
+            .find("\n    /// 顶部工具条里的项目入口")
+            .map(|i| start + i)
+            .unwrap_or(chat.len());
+        let body = &chat[start..end];
+        assert!(
+            body.contains(concat!("right_files.", "open_file")),
+            "open_chat_file 须把命中文件登记进 right_files.open_file(真正在右侧打开预览)"
+        );
+        assert!(
+            body.contains("strip_prefix"),
+            "绝对路径须按项目根 strip_prefix 成相对路径后再登记"
+        );
+        assert!(
+            body.contains("resolve_project_from_session"),
+            "须从当前会话派生项目根,而非用全局/写死路径"
+        );
+        // 仅非 Diff 分支接线:Diff 仍走 diff 面板,不改 right_files 预览
+        assert!(
+            body.contains("ContextTab::Diff") || body.contains("matches!(tab"),
+            "须保留 ContextTab::Diff 的分支判断,只给 Files/Preview 接线"
+        );
+    }
+
+    // ============ 阶段 14 · 聊天滚动位置 默认最新 / 按会话恢复 / 一键回到底 守卫 ============
+
+    /// 守卫(用户 2026-11-23「每次打开软件都停在第一次对话、找最新很麻烦」,
+    /// 选方案 C + 一键回到最新):ListState 进程内常驻(切会话不丢滚动态),
+    /// 需持久化的是进程重启这一跳。要求:①按会话(u64 id)把滚动锚点与轮次
+    /// 游标存进独立 prefs;②离开会话/切会话前读 logical_scroll_top() 捕获当前
+    /// 位置;③启动读盘 scroll_to 恢复,无记录的会话默认最新(Bottom 末尾 +
+    /// nav_cursor 落在 total-1);④底部胶囊有「一键回到最新」按钮强制滚到末尾。
+    #[test]
+    fn stage14_scroll_memo_jump_latest_and_default_latest() {
+        let chat = include_str!("chat.rs");
+        // 所有指纹用 concat! 拆开:守卫自身源码不得连续命中(否则自命中假绿)。
+        let pref = concat!("SCROLL", "_PREF");
+        let file = concat!("chat_scroll", ".json");
+        let memo = concat!("scroll", "_memo");
+        let top = concat!("logical_scroll", "_top()");
+        let capture = concat!("capture_active", "_scroll");
+        let restore = concat!("restore", "_scrolls");
+        let latest = concat!("chat-input-nav", "-latest");
+        let jump = concat!("jump_to", "_latest");
+        assert!(
+            chat.contains(pref) && chat.contains(file),
+            "滚动位置须按会话持久化到独立 prefs 文件 chat_scroll.json"
+        );
+        assert!(
+            chat.contains(memo),
+            "须有按会话 id 记录的滚动位置表 scroll_memo"
+        );
+        assert!(
+            chat.contains(top),
+            "离开会话前须读 ListState::logical_scroll_top() 捕获当前位置"
+        );
+        assert!(
+            chat.contains(capture),
+            "切会话/离开启须调 capture_active_scroll() 写盘"
+        );
+        assert!(
+            chat.contains(restore),
+            "启动须按记录 restore_scrolls() 恢复各会话滚动位置"
+        );
+        assert!(
+            chat.contains(latest),
+            "底部胶囊须有『一键回到最新』按钮 chat-input-nav-latest"
+        );
+        assert!(
+            chat.contains(jump),
+            "一键回到底须有 jump_to_latest() 把列表滚到末尾并置游标到末尾"
+        );
+    }
+
+    /// 阶段 14 纯单测:「默认最新」= total-1,空会话不越界;滚动快照可 serde 往返。
+    #[test]
+    fn stage14_nav_at_latest_and_scroll_memo_roundtrip() {
+        use super::{nav_at_latest, SavedScroll, ScrollMemo};
+        assert_eq!(nav_at_latest(0), 0, "空会话回落到 0,不越界");
+        assert_eq!(nav_at_latest(1), 0);
+        assert_eq!(nav_at_latest(76), 75, "76 轮默认落在第 76 轮(下标 75)");
+        let saved = SavedScroll {
+            item_ix: 1387, // == 消息数,表示「在末尾」
+            offset_in_item: 0.0,
+            nav_cursor: 75,
+        };
+        let mut memo: ScrollMemo = ScrollMemo::new();
+        memo.insert(17, saved);
+        let json = serde_json::to_string(&memo).unwrap();
+        let back: ScrollMemo = serde_json::from_str(&json).unwrap();
+        let s = back.get(&17).expect("按会话 id 取回");
+        assert_eq!(s.item_ix, 1387);
+        assert_eq!(s.nav_cursor, 75);
+        assert!(back.get(&18).is_none(), "不同会话互不串位置");
+    }
+
+    // ============ 阶段 15 · 正文链接「项目外文件」不静默 回归守卫 ============
+
+    /// 守卫(用户 2026-11-23「点击这两个没有提示找不到,也没有跳转」余项):
+    /// chat_file_path 对本机存在但**不在项目根内**的绝对路径也返回 Some,而
+    /// open_chat_file 的 strip_prefix 失败时会静默跳过(既不预览也不回退),
+    /// 导致点这类链接毫无反应。契约:open_chat_file 返回是否成功登记了应用内
+    /// 预览;handle_chat_link_click 在「命中文件」分支据该结果回退到
+    /// open_session_href(系统文件管理器 / 外链 / 远程提示),恢复原有能力。
+    #[test]
+    fn stage15_chat_link_project_external_falls_back_instead_of_silence() {
+        let chat = include_str!("chat.rs");
+        // open_chat_file 须返回 bool(是否登记成功)供调用方决定回退
+        let ocf = chat.find("fn open_chat_file(").expect("须有 open_chat_file");
+        let sig_end = chat[ocf..].find("{").map(|i| ocf + i).unwrap_or(chat.len());
+        let sig = &chat[ocf..sig_end];
+        assert!(
+            sig.contains(concat!("-> ", "bool")) || chat[ocf..ocf + 400].contains(concat!("-> ", "bool")),
+            "open_chat_file 须返回 bool(是否成功登记预览)"
+        );
+        // handle_chat_link_click:open_chat_file 调用点之后仍须有回退
+        let hstart = chat.find("fn handle_chat_link_click(").expect("须有 handle_chat_link_click");
+        let hend = chat[hstart..]
+            .find("/// 助手 Markdown 正文的链接回调")
+            .map(|i| hstart + i)
+            .unwrap_or(chat.len());
+        let body = &chat[hstart..hend];
+        let ocf_call = body.find(concat!("open_chat_", "file(")).unwrap();
+        assert!(
+            body[ocf_call..].contains(concat!("open_session_", "href")),
+            "命中文件但项目外(open_chat_file 返回 false)时须回退 open_session_href,不能静默"
         );
     }
 

@@ -10,7 +10,8 @@ use super::diff_view::{
     diff_row_numbered, expand_tabs, file_edit_view, note_row, skip_row, split_path, stat_badge,
 };
 use super::*;
-use gpui::ScrollAnchor;
+use gpui::{Entity, ScrollAnchor};
+use gpui_component::input::{Editor, EditorState};
 use gpui_component::{notification::Notification, WindowExt as _};
 use hindsight_core::changes::{
     self, FileChanges, MergeBase, Merged, ReadItem, ReadTurn, SnippetReason,
@@ -19,6 +20,7 @@ use hindsight_core::diff::{
     align_side_by_side, collapse, diff_lines, DiffLine, DiffRow, LineTag, SideCell, SideRow,
 };
 use hindsight_core::relations::{self, RelatedFile, SymbolDef};
+use hindsight_core::vcs::VcsSnapshot;
 
 /// 合并视图里改动行前后保留的上下文行数
 const MERGED_CONTEXT: usize = 3;
@@ -99,6 +101,16 @@ pub(super) struct ChangesPanel {
     show_related: bool,
     /// 第三期:项目里的符号定义索引(后台算好)
     symbols: Rc<Vec<SymbolDef>>,
+    /// 版本库差异快照(方案 A):git/svn status + 整文件基线,有则优先于会话转录
+    vcs: Rc<VcsSnapshot>,
+    /// 右列「改动后」是否处于可编辑状态(点「编辑」进入)
+    editing: bool,
+    /// 编辑态下的代码编辑器(按当前文件懒创建;Entity 必须挂在有 window/cx 的地方建)
+    editor: Option<Entity<EditorState>>,
+    /// 编辑器当前绑定的文件 key,切文件时须重建
+    editor_key: Option<String>,
+    /// 编辑态下待保存的磁盘绝对路径
+    editing_path: Option<String>,
     /// 点击标识符后要跳到的目标(文件 key + 1-based 行号),渲染消费后清空
     symbol_jump: std::cell::RefCell<Option<(String, usize)>>,
 }
@@ -115,6 +127,11 @@ impl ChangesPanel {
             related: Rc::new(Vec::new()),
             show_related: true,
             symbols: Rc::new(Vec::new()),
+            vcs: Rc::new(VcsSnapshot::unavailable()),
+            editing: false,
+            editor: None,
+            editor_key: None,
+            editing_path: None,
             symbol_jump: std::cell::RefCell::new(None),
             open: false,
             selected: 0,
@@ -140,6 +157,16 @@ impl ChangesPanel {
     ) -> Self {
         self.related = Rc::new(related);
         self.symbols = Rc::new(symbols);
+        self
+    }
+
+    /// 方案 A:注入版本库快照。接入 git/svn 后,文件列表改用 status 的全部改动文件,
+    /// diff 数据源改为「左=版本库基线,右=工作区当前文件」,始终能左右并排。
+    pub(super) fn with_vcs(mut self, vcs: Rc<VcsSnapshot>) -> Self {
+        if vcs.is_available() {
+            self.files = Rc::new(vcs.files.clone());
+            self.vcs = vcs;
+        }
         self
     }
 }
@@ -344,7 +371,21 @@ fn read_disk(path: &str, project_root: &str) -> Option<String> {
     })
 }
 
-fn compute(file: &FileChanges, messages: &[TranscriptMessage], meta: &SessionMeta) -> MergedView {
+fn compute(
+    file: &FileChanges,
+    messages: &[TranscriptMessage],
+    meta: &SessionMeta,
+    vcs: &VcsSnapshot,
+) -> MergedView {
+    // 方案 A:接入版本库时,左列取 HEAD/BASE 的整文件源码、右列取工作区当前
+    // 整文件,直接喂给 full_view → align_side_by_side,始终能左右并排。不再
+    // 依赖从会话转录反推「改动前整文件」(文件后来又被改过时会退化成片段)。
+    if vcs.is_available() {
+        let key = changes::path_key(&file.path, &meta.project_path);
+        if let Some(d) = vcs.diff_for(&key) {
+            return full_view(&d.old, &d.new, d.kind.merge_base(), false);
+        }
+    }
     let edits: Vec<&FileEdit> = file
         .edits
         .iter()
@@ -393,9 +434,17 @@ fn ensure_merged(detail: &mut DetailState) {
     let Some(file) = panel.files.get(panel.selected) else {
         return;
     };
-    let view = compute(file, &detail.transcript, &detail.meta);
+    let view = compute(file, &detail.transcript, &detail.meta, &panel.vcs);
     let selected = panel.selected;
     detail.changes.merged.insert(selected, Rc::new(view));
+}
+
+/// 离开编辑态:切文件、关面板、切逐次等场景调用,丢弃未保存的编辑内容
+fn leave_editing(detail: &mut DetailState) {
+    detail.changes.editing = false;
+    detail.changes.editor = None;
+    detail.changes.editor_key = None;
+    detail.changes.editing_path = None;
 }
 
 /// 布局批次 L3a:Diff 子态(含 HINDSIGHT_RIGHT_MODE=diff 冷启动)经 open_detail
@@ -631,6 +680,8 @@ impl Workbench {
             sync_selected(detail);
             ensure_merged(detail);
             ensure_read(detail);
+        } else {
+            leave_editing(detail);
         }
         cx.notify();
     }
@@ -639,6 +690,7 @@ impl Workbench {
     pub(super) fn close_changes(&mut self, cx: &mut Context<Self>) -> bool {
         match &mut self.detail {
             Some(detail) if detail.changes.open && detail.zoom.is_none() => {
+                leave_editing(detail);
                 detail.changes.open = false;
                 cx.notify();
                 true
@@ -653,6 +705,7 @@ impl Workbench {
             return;
         };
         if detail.changes.sel_key.as_deref() != Some(key.as_str()) {
+            leave_editing(detail);
             detail.changes.sel_key = Some(key);
             detail.changes.diff_scroll.set_offset(point(px(0.), px(0.)));
             detail.changes.change_cursor = None;
@@ -746,6 +799,273 @@ impl Workbench {
             .into_any_element()
     }
 
+    /// 右列「改动后」进入编辑态:按当前文件懒建一个代码编辑器,初值取版本库
+    /// 快照里的整文件 new(方案 A)或磁盘当前内容。远程会话 / 拿不到内容时不进。
+    fn start_editing(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(detail) = &mut self.detail else {
+            return;
+        };
+        if detail.meta.host.is_empty() == false {
+            return; // 远程会话文件不在本机,不能就地写
+        }
+        let Some(file) = detail.changes.files.get(detail.changes.selected) else {
+            return;
+        };
+        let key = changes::path_key(&file.path, &detail.meta.project_path);
+        let content = detail
+            .changes
+            .vcs
+            .diff_for(&key)
+            .map(|d| d.new.clone())
+            .or_else(|| read_disk(&file.path, &detail.meta.project_path))
+            .unwrap_or_default();
+        let path = if std::path::Path::new(&file.path).is_absolute() {
+            file.path.clone()
+        } else {
+            std::path::PathBuf::from(expand_tilde(&detail.meta.project_path))
+                .join(&file.path)
+                .to_string_lossy()
+                .into_owned()
+        };
+        let state = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .default_value(content)
+                .language("rust")
+        });
+        detail.changes.editor = Some(state);
+        detail.changes.editor_key = Some(key);
+        detail.changes.editing_path = Some(path);
+        detail.changes.editing = true;
+        cx.notify();
+    }
+
+    /// 放弃编辑,回到只读对比
+    fn cancel_editing(&mut self, cx: &mut Context<Self>) {
+        let Some(detail) = &mut self.detail else {
+            return;
+        };
+        detail.changes.editing = false;
+        detail.changes.editor = None;
+        detail.changes.editor_key = None;
+        detail.changes.editing_path = None;
+        cx.notify();
+    }
+
+    /// 把编辑器内容原子写回磁盘,并同步刷新内存里的 vcs 快照与合并 diff 缓存,
+    /// 让左右对比立即反映新工作区内容,不必重载会话。
+    fn save_editing(&mut self, window: &mut gpui::Window, cx: &mut Context<Self>) {
+        let Some(detail) = &mut self.detail else {
+            return;
+        };
+        let Some(state) = detail.changes.editor.clone() else {
+            return;
+        };
+        let Some(path) = detail.changes.editing_path.clone() else {
+            return;
+        };
+        let text = state.read(cx).value().to_string();
+        // 原子写:先写同目录临时文件再 rename,避免半截文件(core 统一封装)
+        let p = std::path::PathBuf::from(&path);
+        let result = hindsight_core::vcs::write_worktree_file(&p, &text);
+        match result {
+            Err(e) => {
+                window.push_notification(
+                    Notification::error(crate::tf!("Save failed: {}", e)),
+                    cx,
+                );
+                return;
+            }
+            Ok(()) => {}
+        }
+        // 刷新 vcs 快照里这份文件的 new(左列基线不动)与列表统计
+        let key = detail.changes.editor_key.clone();
+        if let Some(k) = key.as_deref() {
+            let vcs_mut = Rc::make_mut(&mut detail.changes.vcs);
+            if let Some(d) = vcs_mut.diffs.iter_mut().find(|d| d.key == k) {
+                d.new = text.clone();
+            }
+            // 重算该文件的净增删,列表 badge 跟着变
+            if let Some(old) = vcs_mut
+                .diffs
+                .iter()
+                .find(|d| d.key == k)
+                .map(|d| d.old.clone())
+            {
+                let (a, r) = count(&diff_lines(&old, &text));
+                let files = Rc::make_mut(&mut detail.changes.files);
+                if let Some(f) = files.iter_mut().find(|f| {
+                    changes::path_key(&f.path, &detail.meta.project_path) == k
+                }) {
+                    f.added = a;
+                    f.removed = r;
+                }
+            }
+        }
+        // 合并视图缓存失效,下次渲染用新内容重算整文件 diff
+        detail.changes.merged.clear();
+        detail.changes.editing = false;
+        detail.changes.editor = None;
+        detail.changes.editor_key = None;
+        detail.changes.editing_path = None;
+        ensure_merged(detail);
+        window.push_notification(Notification::success(t("Saved")), cx);
+        cx.notify();
+    }
+
+    /// 编辑态主体:左列仍是只读的版本库基线源码(整文件),右列换成可编辑的
+    /// 代码编辑器,两列等分、各自滚动。退出编辑即回到逐行并排 diff。
+    fn editable_body(&self, view: &MergedView, cx: &Context<Self>) -> AnyElement {
+        let theme = cx.theme();
+        let Some(detail) = &self.detail else {
+            return div().into_any_element();
+        };
+        let Some(state) = detail.changes.editor.as_ref() else {
+            return div().into_any_element();
+        };
+        // 左列:改动前整文件(源码)。方案 A 下直接取 vcs 快照的 old(HEAD/BASE),
+        // 最准确且不依赖折叠后的内联行;非 vcs 会话退回内联 rows 拼回。
+        let (old_text, max_line) = match view {
+            MergedView::Full { rows, max_line, .. } => {
+                let from_vcs = detail
+                    .changes
+                    .editor_key
+                    .as_deref()
+                    .and_then(|k| detail.changes.vcs.diff_for(k))
+                    .map(|d| d.old.clone());
+                let text = from_vcs.unwrap_or_else(|| {
+                    let mut out = String::new();
+                    for row in rows {
+                        match row {
+                            NumberedRow::Line(l, old_no, _) => {
+                                if old_no.is_some() {
+                                    out.push_str(&l.text);
+                                    out.push('\n');
+                                }
+                            }
+                            NumberedRow::Skip(v) => {
+                                for (l, old_no, _) in v {
+                                    if old_no.is_some() {
+                                        out.push_str(&l.text);
+                                        out.push('\n');
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    out
+                });
+                (text, *max_line)
+            }
+            MergedView::Snippets { .. } => (String::new(), 0usize),
+        };
+        let digits = max_line.max(1).to_string().len() as f32;
+        let gutter = zpx(digits * 7.5 + 12.);
+        let left_lines: Vec<AnyElement> = old_text
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                h_flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_start()
+                    .child(
+                        div()
+                            .w(gutter)
+                            .flex_shrink_0()
+                            .flex()
+                            .justify_end()
+                            .pr(zpx(6.))
+                            .text_color(theme.muted_foreground.opacity(0.7))
+                            .child((i + 1).to_string()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .overflow_hidden()
+                            .text_color(theme.foreground.opacity(0.72))
+                            .child(if line.is_empty() { " ".to_string() } else { line.to_string() }),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        h_flex()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .items_stretch()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .bg(theme.background)
+                    .children(left_lines),
+            )
+            .child(div().w(px(1.)).flex_shrink_0().bg(theme.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .child(
+                        Editor::new(state)
+                            .h_full()
+                            .w_full()
+                            .appearance(false)
+                            .bordered(false)
+                            .readonly(false),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// 差异头部的编辑操作:只读态一个「编辑」按钮,编辑态「保存 / 取消」。
+    /// 远程会话文件不在本机,不允许就地写,按钮隐藏。
+    fn edit_toolbar(&self, cx: &Context<Self>) -> Option<AnyElement> {
+        let detail = self.detail.as_ref()?;
+        if !detail.meta.host.is_empty() {
+            return None;
+        }
+        let editing = detail.changes.editing;
+        let buttons = if editing {
+            h_flex()
+                .gap(SPACE_XS)
+                .child(
+                    Button::new("chg-edit-save")
+                        .small()
+                        .rounded(RADIUS_BUTTON)
+                        .label(t("Save"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.save_editing(window, cx)
+                        })),
+                )
+                .child(
+                    Button::new("chg-edit-cancel")
+                        .ghost()
+                        .small()
+                        .rounded(RADIUS_BUTTON)
+                        .label(t("Cancel"))
+                        .on_click(cx.listener(|this, _, _, cx| this.cancel_editing(cx))),
+                )
+                .into_any_element()
+        } else {
+            Button::new("chg-edit-start")
+                .ghost()
+                .small()
+                .rounded(RADIUS_BUTTON)
+                .label(t("Edit"))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.start_editing(window, cx)
+                }))
+                .into_any_element()
+        };
+        Some(buttons)
+    }
+
     /// 关掉面板,滚到这次改动所在的消息、展开它的工具簇并高亮。
     /// Context 抽屉 Files 的「跳到消息」也复用这一条 seq 落点逻辑。
     pub(super) fn jump_to_change(&mut self, msg_ix: usize, cx: &mut Context<Self>) {
@@ -836,6 +1156,7 @@ impl Workbench {
         let next = (cur + delta).rem_euclid(n as isize) as usize;
         let root = detail.meta.project_path.clone();
         let key = changes::path_key(&detail.changes.files[next].path, &root);
+        leave_editing(detail);
         detail.changes.sel_key = Some(key);
         detail.changes.diff_scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(0.)));
         detail.changes.change_cursor = None;
@@ -921,14 +1242,17 @@ impl Workbench {
             .when(file.created, |d| d.child(pill(t("New file"), theme)))
             .when(file.deleted, |d| d.child(pill(t("Deleted"), theme)))
             .child(div().flex_1())
+            .when_some(self.edit_toolbar(cx), |h, b| h.child(b))
             .child(stat_badge(added, removed, theme));
 
         // 渲染 body 的同时由 new_change_anchor 登记改动块锚点,供浮动胶囊的
-        // 上一处/下一处(jump_change)定位。
+        // 上一处/下一处(jump_change)定位。编辑态右列换成可编辑代码区。
         panel.change_anchors.borrow_mut().clear();
         let mut body: Vec<AnyElement> = Vec::new();
         if let Some(view) = merged {
-            if side_by_side {
+            if panel.editing && panel.editor.is_some() {
+                body.push(self.editable_body(&view, cx));
+            } else if side_by_side {
                 body.push(self.side_by_side_body(&view, cx));
             } else {
                 body.push(self.merged_body(&view, file, cx));
@@ -1241,11 +1565,16 @@ impl Workbench {
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme();
-        let mut meta: Vec<AnyElement> = vec![div()
-            .text_size(FONT_LABEL)
-            .text_color(theme.muted_foreground)
-            .child(crate::tp!("{} edit", "{} edits", file.edits.len()))
-            .into_any_element()];
+        let mut meta: Vec<AnyElement> = Vec::new();
+        if !file.edits.is_empty() {
+            meta.push(
+                div()
+                    .text_size(FONT_LABEL)
+                    .text_color(theme.muted_foreground)
+                    .child(crate::tp!("{} edit", "{} edits", file.edits.len()))
+                    .into_any_element(),
+            );
+        }
         if reads > 0 {
             meta.push(
                 div()
@@ -1674,7 +2003,9 @@ impl Workbench {
                 );
             }
         } else if let Some(view) = merged {
-            if side_by_side {
+            if panel.editing && panel.editor.is_some() {
+                body.push(self.editable_body(&view, cx));
+            } else if side_by_side {
                 body.push(self.side_by_side_body(&view, cx));
             } else {
                 body.push(self.merged_body(&view, file, cx));
@@ -1686,6 +2017,7 @@ impl Workbench {
             header = header.child(self.change_nav(change_count, panel.change_cursor, cx));
         }
         header = header
+            .when_some(self.edit_toolbar(cx), |h, b| h.child(b))
             .child(stat_badge(added, removed, theme))
             .child(self.vscode_button(&file.path, 1, cx));
         let right = v_flex().flex_1().min_w_0().h_full().child(header).child(
@@ -1838,6 +2170,8 @@ impl Workbench {
                         MergeBase::FileHistory => {
                             t("Whole file: rebuilt from the agent's file-history backups")
                         }
+                        MergeBase::Git => t("Left: source at git HEAD · Right: working tree"),
+                        MergeBase::Svn => t("Left: source at svn BASE · Right: working tree"),
                     },
                     false,
                 ));
@@ -2195,6 +2529,8 @@ impl Workbench {
                 MergeBase::FileHistory => {
                     t("Whole file: rebuilt from the agent's file-history backups")
                 }
+                MergeBase::Git => t("Left: source at git HEAD · Right: working tree"),
+                MergeBase::Svn => t("Left: source at svn BASE · Right: working tree"),
             },
             false,
         )];

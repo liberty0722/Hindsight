@@ -320,6 +320,10 @@ pub enum MergeBase {
     Snapshot,
     /// 由 agent 自己的 file-history 备份(CodeBuddy / Claude Code)推出
     FileHistory,
+    /// 版本库基线(git HEAD:左=源码,右=工作区当前文件)
+    Git,
+    /// 版本库基线(svn BASE:左=源码,右=工作区当前文件)
+    Svn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
